@@ -5,7 +5,14 @@ import { createClient } from '@supabase/supabase-js';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { ArrowLeft, Save, Truck, Globe, Loader2, Info, Check, PackageOpen } from 'lucide-react';
-import { DHL_COUNTRIES } from '../../lib/dhlRates';
+import {
+    SUPPORTED_PHYSICAL_COUNTRIES,
+    DIGITAL_ONLY_COUNTRIES,
+    isPhysicalShippingSupported,
+    getCountryInfo,
+    normalizeCountryCode,
+    notifyCountryInterest,
+} from '../../lib/countryConfig';
 
 const supabase = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -62,7 +69,7 @@ export default function DeliverySettingsPage() {
             }
 
             if (profileData) {
-                setShipFromCountry(profileData.country || 'Poland');
+                setShipFromCountry(normalizeCountryCode(profileData.country || 'PL'));
                 setFreeShippingEnabled(profileData.free_shipping_enabled || false);
                 setFreeShippingThreshold(profileData.free_shipping_threshold?.toString() || '0');
                 setDisabledCouriers(profileData.disabled_couriers || []);
@@ -123,6 +130,14 @@ export default function DeliverySettingsPage() {
         if (error) {
             alert('Error saving: ' + error.message);
         } else {
+            if (!isPhysicalShippingSupported(shipFromCountry)) {
+                notifyCountryInterest({
+                    countryCode: shipFromCountry,
+                    userEmail: user?.email,
+                    userId: user?.id,
+                    context: 'delivery_settings',
+                }).catch(() => {});
+            }
             alert('✅ Delivery settings saved!');
             router.push('/profile');
         }
@@ -163,13 +178,30 @@ export default function DeliverySettingsPage() {
                             onChange={(e) => setShipFromCountry(e.target.value)}
                             className="w-full p-4 bg-gray-50 border-2 border-gray-200 rounded-xl font-bold text-gray-900 outline-none focus:border-blue-500 transition-all"
                         >
-                            {DHL_COUNTRIES.map(c => (
-                                <option key={c.code} value={c.name}>
-                                    {c.name}
-                                </option>
-                            ))}
+                            <optgroup label="✅ Active Physical Shipping Countries">
+                                {SUPPORTED_PHYSICAL_COUNTRIES.map(c => (
+                                    <option key={c.code} value={c.code}>
+                                        {c.flag} {c.name} ({c.code})
+                                    </option>
+                                ))}
+                            </optgroup>
+                            <optgroup label="🌐 Digital 3D Files Only (Shipping Coming Soon)">
+                                {DIGITAL_ONLY_COUNTRIES.map(c => (
+                                    <option key={c.code} value={c.code}>
+                                        {c.flag} {c.name} ({c.code}) — Digital Only
+                                    </option>
+                                ))}
+                            </optgroup>
                         </select>
-                        <p className="text-[10px] font-medium text-gray-400 mt-2 ml-1">This determines whether shipping is calculated as domestic or cross-border.</p>
+                        {!isPhysicalShippingSupported(shipFromCountry) ? (
+                            <p className="text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-xl p-3 mt-3">
+                                🌐 Physical shipping is not yet available in {getCountryInfo(shipFromCountry).name}. Currently active in Poland, Germany, Czech Republic, and Italy. You can still publish &amp; sell 3D Digital Files!
+                            </p>
+                        ) : (
+                            <p className="text-[10px] font-medium text-gray-400 mt-2 ml-1">
+                                This determines shipping availability &amp; courier rates between your workshop and the buyer.
+                            </p>
+                        )}
                     </div>
 
                     <hr className="border-gray-100" />

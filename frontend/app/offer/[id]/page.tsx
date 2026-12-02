@@ -15,6 +15,13 @@ import { supabase } from '../../lib/supabase';
 import { formatOfferWeight } from '../../lib/offerHelpers';
 import { getMaterialInfo } from '../../lib/materialHelpers';
 import ReviewsSection from '../../components/ReviewsSection';
+import {
+  isPhysicalShippingSupported,
+  isFurgonetkaRouteSupported,
+  getCountryInfo,
+  normalizeCountryCode,
+  notifyCountryInterest,
+} from '../../lib/countryConfig';
 
 export default function OfferDetailsPage() {
   const params = useParams();
@@ -29,6 +36,8 @@ export default function OfferDetailsPage() {
   const [quantity, setQuantity] = useState(1);
   const [currentUser, setCurrentUser] = useState<any>(null);
   const [userRoles, setUserRoles] = useState<string[]>([]);
+  const [buyerCountry, setBuyerCountry] = useState<string>('PL');
+  const [countryInterestSent, setCountryInterestSent] = useState(false);
   const [selectedVariantIndex, setSelectedVariantIndex] = useState(0);
   const [showShareToast, setShowShareToast] = useState(false);
   const [sellerOffers, setSellerOffers] = useState<any[]>([]);
@@ -109,12 +118,15 @@ export default function OfferDetailsPage() {
 
         const { data: profile } = await supabase
           .from('profiles')
-          .select('roles')
+          .select('roles, country')
           .eq('id', user.id)
           .single();
 
         if (profile?.roles) {
           setUserRoles(profile.roles);
+        }
+        if (profile?.country) {
+          setBuyerCountry(normalizeCountryCode(profile.country));
         }
       }
 
@@ -923,6 +935,47 @@ export default function OfferDetailsPage() {
                 >
                   <Edit size={18} className="group-hover:rotate-12 transition-transform" /> Manage Listing
                 </Link>
+              ) : (!isDigital && currentUser && !isPhysicalShippingSupported(buyerCountry)) ? (
+                <div className="p-5 rounded-2xl bg-amber-50 border-2 border-amber-200 text-amber-950 space-y-3">
+                  <p className="text-xs font-black uppercase tracking-wider text-amber-800">
+                    🌐 Physical Shipping Not Yet Available in {getCountryInfo(buyerCountry).flag} {getCountryInfo(buyerCountry).name}
+                  </p>
+                  <p className="text-xs font-medium leading-relaxed text-amber-900/90">
+                    Physical 3D items and on-demand 3D printing are currently active in <strong>Poland, Germany, Czech Republic, and Italy</strong>. You can still freely buy &amp; publish <strong>Digital 3D Files</strong> worldwide!
+                  </p>
+                  <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await notifyCountryInterest({
+                          countryCode: buyerCountry,
+                          userEmail: currentUser?.email,
+                          userId: currentUser?.id,
+                          context: `offer_page_${offer.category}`,
+                        });
+                        setCountryInterestSent(true);
+                      }}
+                      className="flex-1 py-2.5 px-4 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-black text-[11px] uppercase tracking-wider transition-all"
+                    >
+                      {countryInterestSent ? '✓ Team Notified!' : `Notify Me for ${getCountryInfo(buyerCountry).name}`}
+                    </button>
+                    <Link
+                      href="/gallery?category=digital"
+                      className="flex-1 py-2.5 px-4 bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 rounded-xl font-black text-[11px] uppercase tracking-wider text-center transition-all"
+                    >
+                      Browse 3D Files →
+                    </Link>
+                  </div>
+                </div>
+              ) : (!isDigital && currentUser && seller?.country && !isFurgonetkaRouteSupported(seller.country, buyerCountry)) ? (
+                <div className="p-5 rounded-2xl bg-slate-50 border-2 border-slate-200 text-slate-800 space-y-2">
+                  <p className="text-xs font-black uppercase tracking-wider text-slate-700">
+                    🚚 Shipping Route Currently Unavailable
+                  </p>
+                  <p className="text-xs font-medium leading-relaxed text-slate-600">
+                    Direct courier delivery from <strong>{getCountryInfo(seller.country).flag} {getCountryInfo(seller.country).name}</strong> to <strong>{getCountryInfo(buyerCountry).flag} {getCountryInfo(buyerCountry).name}</strong> is not yet supported by our courier partner (routes currently require Poland as origin or destination).
+                  </p>
+                </div>
               ) : isJob ? (
                 /* JOB FULFILLMENT PANEL */
                 <div className="w-full space-y-3">

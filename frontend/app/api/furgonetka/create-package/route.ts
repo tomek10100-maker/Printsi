@@ -341,7 +341,7 @@ export async function POST(req: Request) {
         : country === 'IT' ? '3201234567'
         : country === 'CZ' ? '724567411'
         : country === 'SK' ? '912345678'
-        : country === 'DE' ? '15123456789'
+        : country === 'DE' ? '1701234567'
         : defaultPhone;
       return `${defaultPrefix}${fallbackSubscriber}`;
     };
@@ -360,8 +360,17 @@ export async function POST(req: Request) {
 
     const pointCountry = isPickupPoint ? (selectedPoint.country || selectedPoint.country_code || shippingDetails?.country) : shippingDetails?.country;
     const receiverCountryCode = getCountryCode(pointCountry);
+    const senderCountryCode = getCountryCode(senderProfile?.country || 'PL');
 
-    const pickupPhone = sanitizePhone(senderProfile.phone_number || (senderProfile as any).phone, 'PL', '500600700');
+    // Enforce Furgonetka PL-anchor rule (origin or destination must be Poland)
+    if (senderCountryCode !== 'PL' && receiverCountryCode !== 'PL') {
+      return NextResponse.json({
+        success: false,
+        error: `Courier shipping directly between ${senderCountryCode} and ${receiverCountryCode} is not supported by Furgonetka (one side must be Poland).`,
+      }, { status: 400 });
+    }
+
+    const pickupPhone = sanitizePhone(senderProfile.phone_number || (senderProfile as any).phone, senderCountryCode, '500600700');
     const receiverPhone = sanitizePhone(shippingDetails.phone, receiverCountryCode, '600700800');
 
     const formatPostcodeForCountry = (zip: string, countryCode: string): string => {
@@ -506,12 +515,12 @@ export async function POST(req: Request) {
       receiverStreet = sanitizeStreet(shippingDetails?.address || '', 'Marszałkowska 1');
     }
 
-    let pickupPostcode = formatPolishPostcode(cleanZipCode);
-    let pickupCity = sanitizeCity(cleanCity, 'Warszawa');
-    let pickupStreet = sanitizeStreet(cleanAddress, 'Borkowska 1');
+    let pickupPostcode = formatPostcodeForCountry(cleanZipCode, senderCountryCode);
+    let pickupCity = sanitizeCity(cleanCity, senderCountryCode === 'DE' ? 'Berlin' : senderCountryCode === 'CZ' ? 'Praha' : senderCountryCode === 'IT' ? 'Milano' : 'Warszawa');
+    let pickupStreet = sanitizeStreet(cleanAddress, senderCountryCode === 'DE' ? 'Friedrichstrasse 100' : senderCountryCode === 'CZ' ? 'Vaclavske namesti 1' : senderCountryCode === 'IT' ? 'Via Roma 10' : 'Borkowska 1');
 
     // Determine if this carrier requires point-to-point delivery
-    const pointToPoint = isPointToPoint(carrier);
+    const pointToPoint = senderCountryCode === 'PL' && isPointToPoint(carrier);
 
     // For point-to-point carriers, get the seller's drop-off point.
     const sandboxPickupPoint = process.env.FURGONETKA_SANDBOX_PICKUP_POINT || 'WAW01M';
@@ -537,7 +546,7 @@ export async function POST(req: Request) {
         street: pickupStreet,
         postcode: pickupPostcode,
         city: pickupCity,
-        country_code: 'PL', // Pickup must always be in Poland for Furgonetka
+        country_code: senderCountryCode,
         phone: pickupPhone,
         email: user.email || 'sender@printis.store'
       },

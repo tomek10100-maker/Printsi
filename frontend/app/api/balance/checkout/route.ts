@@ -1,6 +1,12 @@
 ﻿import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { processOrder } from '../../../lib/processOrder';
+import {
+  isFurgonetkaRouteSupported,
+  isPhysicalShippingSupported,
+  normalizeCountryCode,
+} from '@/app/lib/countryConfig';
+import { calculateOrderFees } from '@/app/lib/feeCalculator';
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -38,12 +44,18 @@ export async function POST(req: Request) {
     const offerIds = items.map((i: any) => i.id);
     const { data: dbOffersForBalance } = await supabase
       .from('offers')
-      .select('id, price, color_variants')
+      .select('id, price, category, user_id, color_variants')
       .in('id', offerIds);
     const offerMapForBalance = new Map(dbOffersForBalance?.map((o: any) => [o.id, o]) || []);
 
+    let hasPhysicalItem = false;
+    const sellerIdsSet = new Set<string>();
+
     const resolvedItems = items.map((item: any) => {
       const dbOffer = offerMapForBalance.get(item.id);
+      const itemCategory = dbOffer?.category || item.category || 'physical';
+      if (itemCategory !== 'digital') hasPhysicalItem = true;
+      if (dbOffer?.user_id || item.seller_id) sellerIdsSet.add(dbOffer?.user_id || item.seller_id);
       let realPrice = dbOffer ? Number(dbOffer.price) : Number(item.price || 0);
 
       // Resolve variant price server-side:
@@ -79,11 +91,45 @@ export async function POST(req: Request) {
       return { ...item, price: realPrice };
     });
 
-    // 1b. Calculate cart total & grand total (in EUR) using server-validated prices
+    // Enforce physical shipping country & Furgonetka route restrictions server-side
+    if (hasPhysicalItem) {
+      const buyerCountry = normalizeCountryCode(shipping?.country || 'PL');
+      if (!isPhysicalShippingSupported(buyerCountry)) {
+        return NextResponse.json({
+          success: false,
+          error: `Physical shipping is currently only available in Poland, Germany, Czech Republic, and Italy. You can still purchase 3D Digital Files from ${buyerCountry}!`,
+        }, { status: 400 });
+      }
+      const firstSellerId = Array.from(sellerIdsSet)[0];
+      if (firstSellerId) {
+        const { data: sellerProf } = await supabase
+          .from('profiles')
+          .select('country')
+          .eq('id', firstSellerId)
+          .maybeSingle();
+        const sellerCountry = normalizeCountryCode(sellerProf?.country || 'PL');
+        if (!isFurgonetkaRouteSupported(sellerCountry, buyerCountry)) {
+          return NextResponse.json({
+            success: false,
+            error: `Direct courier shipping between ${sellerCountry} and ${buyerCountry} is not yet supported by our courier partner (routes must start or end in Poland).`,
+          }, { status: 400 });
+        }
+      }
+    }
+
+    // 1b. Calculate cart total & grand total (in EUR) using server-validated prices + Printis fees
     const cartTotalEur = resolvedItems.reduce(
       (total: number, item: any) => total + (item.price * item.quantity), 0
     );
-    const orderTotalEur = cartTotalEur + (shippingCostEur || 0);
+    const validatedShippingEur = hasPhysicalItem ? Math.max(0, Number(shippingCostEur) || 0) : 0;
+    const feeBreakdown = calculateOrderFees({
+      itemsSubtotalEur: cartTotalEur,
+      shippingEur: validatedShippingEur,
+      currency: 'EUR',
+      paymentMethod: 'balance',
+      isTopup: false,
+    });
+    const orderTotalEur = feeBreakdown.grandTotalEur;
 
     // 2. Calculate real balance from database (security – never trust the client)
     const { data: sales, error: salesError } = await supabase

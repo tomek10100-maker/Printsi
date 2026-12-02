@@ -95,14 +95,18 @@ function SuccessContent() {
           return;
         }
 
-        // Standard Order
+        // Standard Order — filter to only the purchased seller's items if multi-seller cart
         const raw = typeof window !== 'undefined' ? localStorage.getItem('printis_cart') : null;
-        const cartItems: any[] = raw ? JSON.parse(raw) : items;
+        const allCartItems: any[] = raw ? JSON.parse(raw) : items;
+        const purchasedSellerId = typeof window !== 'undefined' ? sessionStorage.getItem('printis_purchased_seller_id') : null;
+        const cartItems = purchasedSellerId
+          ? allCartItems.filter((i: any) => i.seller_id === purchasedSellerId)
+          : allCartItems;
 
         const response = await fetch('/api/stripe/order', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId: user.id, items: cartItems, sessionId }),
+          body: JSON.stringify({ userId: user.id, items: cartItems.length > 0 ? cartItems : allCartItems, sessionId }),
         });
 
         const data = await response.json();

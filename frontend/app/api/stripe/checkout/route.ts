@@ -3,6 +3,17 @@ import { stripe } from '../../../lib/stripe';
 import type Stripe from 'stripe';
 import { getSiteUrl } from '@/app/lib/getSiteUrl';
 import { createClient } from '@supabase/supabase-js';
+import {
+  isAllowedCurrency,
+  isFurgonetkaRouteSupported,
+  isPhysicalShippingSupported,
+  normalizeCountryCode,
+} from '@/app/lib/countryConfig';
+import {
+  calculateOrderFees,
+  getServerExchangeRate,
+  round2,
+} from '@/app/lib/feeCalculator';
 
 const supabaseAdmin = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -15,15 +26,14 @@ export async function POST(req: Request) {
       items,
       email,
       selectedCurrency,
-      exchangeRate,
       userId,
       shippingCostEur,
       shippingLabel,
+      shippingCarrier,
       shipping,
       isTopup,
       topupAmount,
       selectedPoint,
-      grandTotalEur,   // <-- exact total pre-calculated by checkout UI
     } = await req.json();
 
     // 1. Validation for standard checkout
@@ -38,46 +48,76 @@ export async function POST(req: Request) {
       }
     }
 
-    const currency = (selectedCurrency || 'eur').toLowerCase();
+    // Enforce restricted launch currencies (EUR, PLN, CZK only)
+    const upperCurrency = isAllowedCurrency(selectedCurrency)
+      ? selectedCurrency.toUpperCase()
+      : 'EUR';
+    const currency = upperCurrency.toLowerCase();
+
+    // ALWAYS fetch live exchange rate server-side (never trust client-sent rate!)
+    const serverExchangeRate = await getServerExchangeRate(upperCurrency);
     const line_items: Stripe.Checkout.SessionCreateParams.LineItem[] = [];
 
+    let totalEurForMetadata = 0;
+    let validatedShippingEur = 0;
+    let topupNetLocalForMetadata = 0;
+    let topupNetEurForMetadata = 0;
+
     if (isTopup) {
-      // 2. Handle Wallet Top-up
-      const amount = Math.round(Number(topupAmount) * 100);
+      // 2. Handle Wallet Top-up (user enters desired net wallet credit in their currency)
+      const requestedLocal = Math.max(1, Number(topupAmount) || 0);
+      const requestedEur = requestedLocal / serverExchangeRate;
+      const fees = calculateOrderFees({
+        itemsSubtotalEur: requestedEur,
+        shippingEur: 0,
+        currency: upperCurrency,
+        paymentMethod: 'stripe',
+        isTopup: true,
+      });
+
+      topupNetLocalForMetadata = round2(requestedLocal);
+      topupNetEurForMetadata = requestedEur;
+      totalEurForMetadata = fees.grandTotalEur;
+
+      const totalInSmallestUnit = Math.max(50, Math.ceil(fees.grandTotalEur * serverExchangeRate * 100));
+
       line_items.push({
         price_data: {
           currency,
           product_data: {
             name: 'Printis Wallet Top-up',
-            description: `Refilling digital balance for faster 3D marketplace transactions.`,
+            description: `Net wallet credit: ${topupNetLocalForMetadata.toFixed(2)} ${upperCurrency} (includes payment processing fee)`,
             images: ['https://raw.githubusercontent.com/lucide-react/lucide/main/icons/wallet.png'],
           },
-          unit_amount: amount,
+          unit_amount: totalInSmallestUnit,
         },
         quantity: 1,
       });
     } else {
       // 3. Standard checkout — recalculate prices server-side from Supabase database
-      // to ensure buyer cannot manipulate prices via HTTP request payload.
-      // We also fetch color_variants JSON to validate per-variant pricing correctly.
       const offerIds = items.map((i: any) => i.id);
       const { data: dbOffers } = await supabaseAdmin
         .from('offers')
-        .select('id, price, user_id, title, color_variants')
+        .select('id, price, user_id, title, category, color_variants')
         .in('id', offerIds);
 
       const offerMap = new Map(dbOffers?.map((o: any) => [o.id, o]) || []);
       let itemsSubtotalEur = 0;
+      let hasPhysicalItem = false;
+      const sellerIds = new Set<string>();
+
       for (const item of items) {
         const dbOffer = offerMap.get(item.id);
+        const category = dbOffer?.category || item.category || 'physical';
+        if (category !== 'digital') {
+          hasPhysicalItem = true;
+        }
+        if (dbOffer?.user_id || item.seller_id) {
+          sellerIds.add(dbOffer?.user_id || item.seller_id);
+        }
+
         let realPrice = dbOffer ? Number(dbOffer.price) : Number(item.price || 0);
 
-        // If the offer has color variants, resolve the correct variant price server-side.
-        // Strategy:
-        //   1. If item.variant_name is set → find exact match by color_name.
-        //   2. If no variant_name but item.price matches a known variant priceEUR → accept it
-        //      (buyer selected a variant but cart didn't store the name, price is still DB-verified).
-        //   3. Otherwise fall back to the base offer.price.
         if (dbOffer?.color_variants) {
           let variants: any[] = [];
           try {
@@ -87,22 +127,19 @@ export async function POST(req: Request) {
           } catch (_) { /* keep base price */ }
 
           if (variants.length > 0) {
-            // Step 1: match by variant_name
             if (item.variant_name) {
               const byName = variants.find((v: any) => v.color_name === item.variant_name);
               if (byName && typeof byName.priceEUR === 'number') {
                 realPrice = byName.priceEUR;
               }
             } else {
-              // Step 2: no name — verify the client-sent price exists in DB variant list
               const clientPrice = Number(item.price);
               const byPrice = variants.find(
                 (v: any) => typeof v.priceEUR === 'number' && Math.abs(v.priceEUR - clientPrice) < 0.01
               );
               if (byPrice) {
-                realPrice = byPrice.priceEUR; // use DB value (verified match)
+                realPrice = byPrice.priceEUR;
               }
-              // else: realPrice stays as offers.price (base)
             }
           }
         }
@@ -110,15 +147,47 @@ export async function POST(req: Request) {
         itemsSubtotalEur += realPrice * (Number(item.quantity) || 1);
       }
 
-      const validatedShippingEur = Math.max(0, Number(shippingCostEur) || 0);
-      const feeBaseEur = itemsSubtotalEur + validatedShippingEur;
-      const isForeign = currency !== 'eur';
-      const feesEur = feeBaseEur * (0.01 + 0.025 + (isForeign ? 0.015 : 0));
-      const serverCalculatedTotalEur = feeBaseEur + feesEur;
-      const safeExchangeRate = Number(exchangeRate) || 1;
-      const totalInSmallestUnit = Math.max(50, Math.round(serverCalculatedTotalEur * safeExchangeRate * 100));
+      // Enforce physical shipping country & Furgonetka route restrictions server-side
+      if (hasPhysicalItem) {
+        const buyerCountry = normalizeCountryCode(
+          shipping?.address?.country || shipping?.country || 'PL'
+        );
+        if (!isPhysicalShippingSupported(buyerCountry)) {
+          return NextResponse.json({
+            error: `Physical shipping is currently only available in Poland, Germany, Czech Republic, and Italy. You can still purchase 3D Digital Files from ${buyerCountry}!`,
+          }, { status: 400 });
+        }
 
-      // Build a human-readable order summary label
+        const firstSellerId = Array.from(sellerIds)[0];
+        if (firstSellerId) {
+          const { data: sellerProfile } = await supabaseAdmin
+            .from('profiles')
+            .select('country')
+            .eq('id', firstSellerId)
+            .maybeSingle();
+          const sellerCountry = normalizeCountryCode(sellerProfile?.country || 'PL');
+          if (!isFurgonetkaRouteSupported(sellerCountry, buyerCountry)) {
+            return NextResponse.json({
+              error: `Direct courier shipping between ${sellerCountry} and ${buyerCountry} is not yet supported by our courier partner (routes must start or end in Poland).`,
+            }, { status: 400 });
+          }
+        }
+      }
+
+      validatedShippingEur = hasPhysicalItem ? Math.max(0, Number(shippingCostEur) || 0) : 0;
+
+      const fees = calculateOrderFees({
+        itemsSubtotalEur,
+        shippingEur: validatedShippingEur,
+        currency: upperCurrency,
+        paymentMethod: 'stripe',
+        isTopup: false,
+      });
+
+      totalEurForMetadata = fees.grandTotalEur;
+      // Round UP to smallest unit so Stripe conversion never loses cents
+      const totalInSmallestUnit = Math.max(50, Math.ceil(fees.grandTotalEur * serverExchangeRate * 100));
+
       const itemNames = items.map((i: any) => `${i.quantity}× ${i.name || i.title}`).join(', ');
       const summaryLabel = `Printis Order${itemNames.length <= 80 ? ': ' + itemNames : ''}`;
 
@@ -129,7 +198,7 @@ export async function POST(req: Request) {
             name: summaryLabel,
             description: [
               shippingLabel ? `Shipping: ${shippingLabel}` : null,
-              'Includes Printis platform fees',
+              'Includes Printis Tax & Buyer Protection',
             ].filter(Boolean).join(' · '),
           },
           unit_amount: totalInSmallestUnit,
@@ -144,6 +213,14 @@ export async function POST(req: Request) {
       payment_method_types.push('blik', 'p24');
     }
 
+    const enrichedShipping = shipping
+      ? {
+          ...shipping,
+          carrier: shippingCarrier || shipping.carrier || '',
+          shippingLabel: shippingLabel || shipping.shippingLabel || '',
+        }
+      : null;
+
     const session = await stripe.checkout.sessions.create({
       mode: 'payment',
       locale: 'en',
@@ -153,11 +230,15 @@ export async function POST(req: Request) {
       metadata: {
         userId: userId,
         type: isTopup ? 'topup' : 'order',
-        topup_amount: isTopup ? topupAmount.toString() : '0',
-        topup_rate: isTopup ? exchangeRate.toString() : '1',
+        total_eur: totalEurForMetadata.toFixed(4),
+        shipping_cost_eur: validatedShippingEur.toFixed(4),
+        exchange_rate: serverExchangeRate.toString(),
+        topup_amount: isTopup ? topupNetLocalForMetadata.toString() : '0',
+        topup_net_eur: isTopup ? topupNetEurForMetadata.toFixed(6) : '0',
+        topup_rate: serverExchangeRate.toString(),
         items: isTopup ? '[]' : JSON.stringify(items.map((i: any) => ({ id: i.id, q: i.quantity }))).substring(0, 500),
         selected_point: selectedPoint ? JSON.stringify(selectedPoint) : '',
-        shipping_custom: shipping ? JSON.stringify(shipping) : '',
+        shipping_custom: enrichedShipping ? JSON.stringify(enrichedShipping) : '',
       },
       success_url: `${getSiteUrl()}/success?session_id={CHECKOUT_SESSION_ID}&type=${isTopup ? 'topup' : 'order'}`,
       cancel_url: `${getSiteUrl()}/${isTopup ? 'profile/billing' : 'cart'}`,

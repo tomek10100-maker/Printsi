@@ -5,6 +5,7 @@ import { sendOutOfStockEmail, sendLowFilamentWarning } from './sendNotificationE
 import { furgonetkaClient } from './furgonetkaClient';
 import { calculateParcel, parseDimensionString } from './shippingRates';
 import { parseWeightToGrams } from './dhlRates';
+import { normalizeCountryCode, isFurgonetkaRouteSupported } from './countryConfig';
 
 
 const supabase = createClient(
@@ -415,16 +416,22 @@ async function autoCreateFurgonetkaShipment(
       return d || zip || '00000';
     };
 
-    const rcvrCountryCode = (shippingDetails.country || 'PL').toUpperCase().slice(0,2);
+    const rcvrCountryCode = normalizeCountryCode(shippingDetails.country || 'PL');
+    const senderCountryCode = normalizeCountryCode(senderProfile.country || 'PL');
+
+    if (!isFurgonetkaRouteSupported(senderCountryCode, rcvrCountryCode)) {
+      console.warn(`[AutoShipment] Route ${senderCountryCode} -> ${rcvrCountryCode} not supported by Furgonetka. Skipping auto-booking.`);
+      return;
+    }
 
     // Pickup (sender) address
     const pickupPayload = {
       name: sanitizeName(senderProfile.full_name),
       street: sanitizeStreet(senderProfile.address),
-      postcode: fmtZip(senderProfile.zip_code, 'PL'),
+      postcode: fmtZip(senderProfile.zip_code, senderCountryCode),
       city: sanitizeCity(senderProfile.city),
-      country_code: 'PL',
-      phone: sanitizePhone(senderProfile.phone_number || senderProfile.phone, 'PL', '500600700'),
+      country_code: senderCountryCode,
+      phone: sanitizePhone(senderProfile.phone_number || senderProfile.phone, senderCountryCode, '500600700'),
       email: 'seller@printis.store',
     } as any;
 
@@ -459,8 +466,8 @@ async function autoCreateFurgonetkaShipment(
       ? (process.env.FURGONETKA_SANDBOX_PICKUP_POINT || 'WAW01M')
       : (process.env.FURGONETKA_PICKUP_POINT || '');
 
-    if (isPointToPoint && carrier === 'inpost' && pickupPointCode) pickupPayload.point = pickupPointCode;
-    if (isPointToPoint && selectedPoint?.code) receiverPayload.point = selectedPoint.code;
+    if (senderCountryCode === 'PL' && isPointToPoint && carrier === 'inpost' && pickupPointCode) pickupPayload.point = pickupPointCode;
+    if (senderCountryCode === 'PL' && isPointToPoint && selectedPoint?.code) receiverPayload.point = selectedPoint.code;
 
     const furgoPayload = {
       pickup: pickupPayload,

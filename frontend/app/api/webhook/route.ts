@@ -96,12 +96,22 @@ export async function POST(req: Request) {
       }
     }
 
-    // --- 1. Create the order ---
+    // --- 1. Create the order (store total_amount in EUR consistently across all currencies) ---
+    const metaTotalEur = Number(session.metadata?.total_eur);
+    const metaRate = Number(session.metadata?.exchange_rate) || 1;
+    const metaShippingEur = Number(session.metadata?.shipping_cost_eur) || 0;
+    const totalAmountEur = metaTotalEur > 0
+      ? metaTotalEur
+      : session.amount_total
+        ? (session.amount_total / 100) / (metaRate > 0 ? metaRate : 1)
+        : 0;
+
     const { data: newOrder, error: orderError } = await supabase
       .from('orders')
       .insert({
         buyer_id: userId,
-        total_amount: session.amount_total ? session.amount_total / 100 : 0,
+        total_amount: Math.round(totalAmountEur * 100) / 100,
+        shipping_cost_eur: Math.round(metaShippingEur * 100) / 100,
         status: 'paid_awaiting_transfer',
         shipping_address: {
           ...((session as any).shipping_details || session.customer_details || {}),

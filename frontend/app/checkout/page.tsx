@@ -12,7 +12,17 @@ import {
   AlertCircle, Zap, TrendingUp, Plus, CheckCircle2
 } from 'lucide-react';
 import Link from 'next/link';
-import { DHL_COUNTRIES, countryNameToCode, parseWeightToGrams } from '../lib/dhlRates';
+import { parseWeightToGrams } from '../lib/dhlRates';
+import {
+  SUPPORTED_PHYSICAL_COUNTRIES,
+  DIGITAL_ONLY_COUNTRIES,
+  isPhysicalShippingSupported,
+  isFurgonetkaRouteSupported,
+  getCountryInfo,
+  normalizeCountryCode,
+  notifyCountryInterest,
+} from '../lib/countryConfig';
+import { calculateOrderFees } from '../lib/feeCalculator';
 import {
   getShippingOptions,
   calculateParcel,
@@ -70,7 +80,9 @@ function CheckoutInner() {
   const [offerWeights, setOfferWeights] = useState<Record<string, number>>({});
   const [offerDimensions, setOfferDimensions] = useState<Record<string, string>>({});
   const [sellerCountries, setSellerCountries] = useState<Record<string, string>>({});
+  const [sellerAddresses, setSellerAddresses] = useState<Record<string, { city: string; zip: string }>>({});
   const [sellerDisabledCouriers, setSellerDisabledCouriers] = useState<Record<string, string[]>>({});
+  const [interestSentForCountry, setInterestSentForCountry] = useState<string | null>(null);
   const [sellerDeliverySettings, setSellerDeliverySettings] = useState<Record<string, any>>({});
   // Flag: true once seller profile data (including disabled_couriers) has been fetched
   const [sellerDataLoaded, setSellerDataLoaded] = useState(false);
@@ -261,8 +273,18 @@ function CheckoutInner() {
     const combinedDisabledCouriers = Array.from(disabledCouriersSet);
 
     const firstSellerId = shippableItems[0]?.seller_id;
-    const fromCode = (sellerCountries as any)[firstSellerId] || 'PL';
-    const toCode = formData.country;
+    const fromCode = normalizeCountryCode((sellerCountries as any)[firstSellerId] || 'PL');
+    const toCode = normalizeCountryCode(formData.country || 'PL');
+    const sellerAddr = sellerAddresses[firstSellerId] || { city: '', zip: '' };
+
+    // Stop immediately if buyer country or sender->buyer route isn't supported for physical shipping
+    if (!isPhysicalShippingSupported(toCode) || !isFurgonetkaRouteSupported(fromCode, toCode)) {
+      setStableShippingOptions([]);
+      setSelectedShipping(null);
+      setShippingLoading(false);
+      return;
+    }
+
     const parcel = calculateParcel(maxDimsMm, totalWeightGrams);
 
     setShippingLoading(true);
@@ -276,20 +298,27 @@ function CheckoutInner() {
           lengthCm: parcel.lengthCm,
           weightGrams: parcel.weightGrams,
           fromCountry: fromCode,
+          fromZip: sellerAddr.zip || '',
+          fromCity: sellerAddr.city || '',
           toCountry: toCode,
           toZip: formData.zip || selectedPoint?.zip || (selectedPoint as any)?.postcode || '',
           toCity: formData.city || selectedPoint?.city || '',
           selectedPointCode: selectedPoint?.code || '',
-          plnToEurRate: plnRate, // Pass live PLN→EUR rate so server uses correct conversion
+          plnToEurRate: plnRate,
           disabledCouriers: combinedDisabledCouriers,
         }),
       });
       const data = await res.json();
+      if (data.routeUnsupported) {
+        setStableShippingOptions([]);
+        setSelectedShipping(null);
+        return;
+      }
       if (data.success && data.options && data.options.length > 0) {
-        // Live prices from Furgonetka — convert PLN to EUR using current rate
+        // Live prices from Furgonetka (already include safety margin + upward EUR rounding)
         const rawLiveOptions: ShippingOption[] = data.options.map((o: any) => ({
           ...o,
-          priceEur: Math.round((o.pricePln / plnRate) * 100) / 100,
+          priceEur: o.priceEur || Math.ceil((o.pricePln / plnRate) * 100) / 100,
         }));
         const liveOptions = filterOptionsByDisabledCouriers(rawLiveOptions, combinedDisabledCouriers);
         setStableShippingOptions(liveOptions);
@@ -316,13 +345,29 @@ function CheckoutInner() {
         const still = staticOptions.find(o => o.id === prev.id);
         return still || staticOptions[0];
       });
+    } else {
+      setStableShippingOptions([]);
+      setSelectedShipping(null);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasShippable, items, offerWeights, offerDimensions, sellerCountries, sellerDisabledCouriers, formData.country, formData.zip, formData.city, selectedPoint, rates, sellerDataLoaded]);
+  }, [hasShippable, items, offerWeights, offerDimensions, sellerCountries, sellerAddresses, sellerDisabledCouriers, formData.country, formData.zip, formData.city, selectedPoint, rates, sellerDataLoaded]);
 
   useEffect(() => {
     fetchShippingOptions();
   }, [fetchShippingOptions]);
+
+  const firstShippableSellerId = useMemo(
+    () => items.find(i => i.category !== 'digital')?.seller_id || '',
+    [items]
+  );
+  const sellerOriginCountry = normalizeCountryCode(sellerCountries[firstShippableSellerId] || 'PL');
+  const buyerTargetCountry = normalizeCountryCode(formData.country || 'PL');
+  const isBuyerCountryUnsupported = hasShippable && !isPhysicalShippingSupported(buyerTargetCountry);
+  const isShippingRouteUnsupported =
+    hasShippable &&
+    sellerDataLoaded &&
+    isPhysicalShippingSupported(buyerTargetCountry) &&
+    !isFurgonetkaRouteSupported(sellerOriginCountry, buyerTargetCountry);
 
   const shippingPln = selectedShipping?.pricePln ?? 0;
 
@@ -332,15 +377,21 @@ function CheckoutInner() {
     return selectedShipping.priceEur;
   }, [isTopup, hasShippable, selectedShipping]);
 
-  // --- Fee calculations ---
-  const feeBase = cartTotalEur + (shippingEur ?? 0); // base for fees
-  const printsiTaxEur = isTopup ? 0 : feeBase * 0.01;          // 1% Printsi Tax
-  const buyerProtectionEur = isTopup ? 0 : feeBase * 0.025;    // 2.5% Buyer Protection
-  const isForeignCurrency = currency !== 'EUR';
-  const currencyConversionEur = (isTopup || !isForeignCurrency) ? 0 : feeBase * 0.015; // 1.5% only for non-EUR
-  const totalFeesEur = printsiTaxEur + buyerProtectionEur + currencyConversionEur;
+  // --- Centralized Zero-Loss Fee Calculations (identical to server /api/stripe/checkout & /api/balance/checkout) ---
+  const feeBreakdown = useMemo(() => calculateOrderFees({
+    itemsSubtotalEur: cartTotalEur,
+    shippingEur: shippingEur ?? 0,
+    currency,
+    paymentMethod,
+    isTopup,
+  }), [cartTotalEur, shippingEur, currency, paymentMethod, isTopup]);
 
-  const grandTotalEur = feeBase + totalFeesEur;
+  const printsiTaxEur = feeBreakdown.printisTaxEur;
+  const buyerProtectionEur = feeBreakdown.buyerProtectionEur;
+  const isForeignCurrency = feeBreakdown.isForeignCurrency;
+  const currencyConversionEur = feeBreakdown.currencyConversionEur;
+  const totalFeesEur = feeBreakdown.totalFeesEur;
+  const grandTotalEur = feeBreakdown.grandTotalEur;
 
   useEffect(() => {
     const fetchUserData = async () => {
@@ -357,7 +408,7 @@ function CheckoutInner() {
       const { data: profile } = await supabase.from('profiles').select('*').eq('id', user.id).single();
       if (profile || savedLocal) {
         const rawCountry = profile?.country || savedLocal?.country || 'PL';
-        const countryCode = rawCountry.length === 2 ? rawCountry.toUpperCase() : (countryNameToCode(rawCountry) || 'PL');
+        const countryCode = normalizeCountryCode(rawCountry);
         const cleanAddr = sanitizeSavedAddress(profile?.address || savedLocal?.address);
         setFormData({
           fullName: profile?.full_name || savedLocal?.fullName || '',
@@ -403,13 +454,13 @@ function CheckoutInner() {
             
             const { data: profilesData, error: profileErr } = await supabase
               .from('profiles')
-              .select('id, country, disabled_couriers')
+              .select('id, country, city, zip_code, disabled_couriers')
               .in('id', uniqueSellerIds);
 
             if (profileErr) {
               const { data: fallbackProfiles } = await supabase
                 .from('profiles')
-                .select('id, country')
+                .select('id, country, city, zip_code')
                 .in('id', uniqueSellerIds);
               sellerProfiles = fallbackProfiles;
             } else {
@@ -417,16 +468,17 @@ function CheckoutInner() {
             }
 
             const countries: Record<string, string> = {};
+            const addresses: Record<string, { city: string; zip: string }> = {};
             const disabledMap: Record<string, string[]> = {};
             
             sellerProfiles?.forEach(p => {
-              const code = (p.country || 'PL').length === 2
-                ? p.country.toUpperCase()
-                : (countryNameToCode(p.country) || 'PL');
+              const code = normalizeCountryCode(p.country || 'PL');
               countries[p.id] = code;
+              addresses[p.id] = { city: p.city || '', zip: p.zip_code || '' };
               disabledMap[p.id] = p.disabled_couriers || [];
             });
             setSellerCountries(countries);
+            setSellerAddresses(addresses);
             setSellerDisabledCouriers(disabledMap);
             setSellerDataLoaded(true); // Seller data is ready — safe to fetch shipping options now
           } else {
@@ -458,6 +510,16 @@ function CheckoutInner() {
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     const { name, value } = e.target;
     setFormData({ ...formData, [name]: value });
+    if (name === 'country' && !isPhysicalShippingSupported(value)) {
+      notifyCountryInterest({
+        countryCode: value,
+        userEmail: user?.email || formData.email,
+        userName: formData.fullName,
+        userId: user?.id,
+        context: 'checkout_country_select',
+      }).catch(() => {});
+      setInterestSentForCountry(value);
+    }
   };
 
   const isSubmittingRef = React.useRef(false);
@@ -471,6 +533,14 @@ function CheckoutInner() {
       alert('You cannot purchase your own listing.');
       return;
     }
+    if (isBuyerCountryUnsupported) {
+      alert(`Physical shipping isn't available in ${getCountryInfo(buyerTargetCountry).name} yet. Currently active in Poland, Germany, Czech Republic, and Italy.`);
+      return;
+    }
+    if (isShippingRouteUnsupported) {
+      alert(`Courier shipping directly between ${getCountryInfo(sellerOriginCountry).name} and ${getCountryInfo(buyerTargetCountry).name} is not yet supported.`);
+      return;
+    }
     if (hasShippable && !selectedShipping) { alert('Please select a shipping method.'); return; }
     if (isPickupOption && !selectedPoint) {
       setShowMapError(true);
@@ -482,30 +552,26 @@ function CheckoutInner() {
       const cleanName = (formData.fullName || '').trim();
       const nameParts = cleanName.split(/\s+/).filter(p => p.length >= 2);
       if (nameParts.length < 2) {
-        alert('Please enter your valid full First and Last Name (at least two words, e.g. "Jean Dupont"). Pseudonyms or single names are not accepted for courier delivery.');
+        alert('Please enter your valid full First and Last Name (at least two words, e.g. "Jan Kowalski"). Pseudonyms or single names are not accepted for courier delivery.');
         return;
       }
 
       // 2. Phone Number Validation & E.164 Formatting
       const rawPhone = (formData.phone || '').trim().replace(/[^\d+]/g, '');
-      const digitsOnly = rawPhone.replace(/\D/g, '');
-      const country = (formData.country || 'PL').toUpperCase();
+      const phoneDigitsOnly = rawPhone.replace(/\D/g, '');
+      const country = normalizeCountryCode(formData.country || 'PL');
 
-      if (digitsOnly.length < 7) {
-        alert('Please enter a valid phone number with international country code (e.g. +33 6 12 34 56 78 for France).');
-        return;
-      }
-
-      if (country === 'FR' && (rawPhone.startsWith('+1') || digitsOnly.length < 9)) {
-        alert('Please enter a valid French mobile phone number starting with +33 (e.g. +33 6 12 34 56 78).');
+      if (phoneDigitsOnly.length < 7) {
+        alert('Please enter a valid phone number with international country code (e.g. +48 500 600 700, +49 151 23456789, +420 724 567 411, or +39 320 123 4567).');
         return;
       }
 
       // 3. Postal Code Validation (strictly required ONLY for home address delivery, bypassed for pickup points!)
       if (!isPickupOption) {
-        if (country === 'FR' || country === 'DE' || country === 'IT' || country === 'ES') {
-          if (digitsOnly.length !== 5) {
-            alert(`Postal code for ${country} must contain exactly 5 digits (e.g. 69003 for Lyon).`);
+        const zipDigitsOnly = (formData.zip || '').replace(/\D/g, '');
+        if (['PL', 'DE', 'IT', 'CZ'].includes(country)) {
+          if (zipDigitsOnly.length !== 5) {
+            alert(`Postal code for ${getCountryInfo(country).name} must contain exactly 5 digits (e.g. ${getCountryInfo(country).sampleZip}).`);
             return;
           }
         }
@@ -555,7 +621,9 @@ function CheckoutInner() {
           address: formData.address,
           city: formData.city,
           zip: formData.zip,
-          country: formData.country
+          country: formData.country,
+          carrier: selectedShipping?.carrier || '',
+          shippingLabel: selectedShipping ? `${selectedShipping.carrier} ${selectedShipping.service}` : '',
         } : undefined;
 
         // Sanitize pickup point zip code (e.g. 74-210 -> 74210 for France)
@@ -640,6 +708,7 @@ function CheckoutInner() {
               selectedCurrency: currency, exchangeRate: currentRate,
               shippingCostEur: shippingEur || 0,
               grandTotalEur: grandTotalEur,
+              shippingCarrier: selectedShipping?.carrier || '',
               shippingLabel: selectedShipping ? `${selectedShipping.carrier} ${selectedShipping.service}` : 'Shipping',
               phone: formData.phone,
               shipping: hasShippable ? {
@@ -814,7 +883,16 @@ function CheckoutInner() {
                         className="w-full p-4 bg-gray-50 border border-gray-200 rounded-xl focus:border-blue-500 outline-none font-bold text-gray-900"
                       />
                       <select name="country" value={formData.country} onChange={handleInputChange} className="w-full p-4 bg-gray-50 border border-gray-200 rounded-xl font-bold text-gray-900">
-                        {DHL_COUNTRIES.map(c => <option key={c.code} value={c.code}>{c.name}</option>)}
+                        <optgroup label="✅ Active Physical Shipping Countries">
+                          {SUPPORTED_PHYSICAL_COUNTRIES.map(c => (
+                            <option key={c.code} value={c.code}>{c.flag} {c.name}</option>
+                          ))}
+                        </optgroup>
+                        <optgroup label="🌐 Digital 3D Files Only (Physical Coming Soon)">
+                          {DIGITAL_ONLY_COUNTRIES.map(c => (
+                            <option key={c.code} value={c.code}>{c.flag} {c.name} (Digital Only)</option>
+                          ))}
+                        </optgroup>
                       </select>
 
                       {!isPickupOption ? (
@@ -875,10 +953,31 @@ function CheckoutInner() {
                     </span>
                     Delivery Method
                   </h2>
-                  {(shippingLoading || stableShippingOptions.length === 0) ? (
+                  {isBuyerCountryUnsupported ? (
+                    <div className="p-5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 space-y-2">
+                      <p className="text-xs font-black uppercase tracking-wider text-amber-300">
+                        🌐 Physical Shipping Not Yet Available in {getCountryInfo(buyerTargetCountry).flag} {getCountryInfo(buyerTargetCountry).name}
+                      </p>
+                      <p className="text-xs font-medium leading-relaxed text-amber-100/90">
+                        Physical 3D items and 3D printing shipping are currently available in <strong>Poland, Germany, Czech Republic, and Italy</strong>. You can still buy and publish <strong>Digital 3D Files</strong> worldwide!
+                        {interestSentForCountry === buyerTargetCountry && (
+                          <span className="block mt-1.5 text-emerald-300 font-bold">✓ We&apos;ve notified our team about your interest in {getCountryInfo(buyerTargetCountry).name}!</span>
+                        )}
+                      </p>
+                    </div>
+                  ) : isShippingRouteUnsupported ? (
+                    <div className="p-5 rounded-2xl bg-slate-800/80 border border-slate-600/50 text-slate-200 space-y-2">
+                      <p className="text-xs font-black uppercase tracking-wider text-amber-300">
+                        🚚 Shipping Route Not Yet Available ({getCountryInfo(sellerOriginCountry).flag} {sellerOriginCountry} → {getCountryInfo(buyerTargetCountry).flag} {buyerTargetCountry})
+                      </p>
+                      <p className="text-xs font-medium leading-relaxed text-slate-300">
+                        Direct courier delivery from <strong>{getCountryInfo(sellerOriginCountry).name}</strong> to <strong>{getCountryInfo(buyerTargetCountry).name}</strong> is not yet supported by our integrated shipping partner (physical routes currently require Poland as origin or destination).
+                      </p>
+                    </div>
+                  ) : (shippingLoading || stableShippingOptions.length === 0) ? (
                     <div style={{ display: 'flex', alignItems: 'center', gap: 12, color: '#6b7280' }}>
                       <Loader2 className="animate-spin" size={18} />
-                      <p style={{ fontSize: '13px', fontWeight: 700 }}>Calculating live shipping prices…</p>
+                      <p style={{ fontSize: '13px', fontWeight: 700 }}>Calculating live shipping prices ({sellerOriginCountry} → {buyerTargetCountry})…</p>
                     </div>
                   ) : (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -1230,7 +1329,7 @@ function CheckoutInner() {
                 )}
 
                 {/* ---- FEES ---- */}
-                {!isTopup && (
+                {!isTopup ? (
                   <div className="bg-gray-50 rounded-2xl p-4 space-y-2.5 border border-gray-100">
                     <p className="text-[10px] font-black uppercase tracking-[0.18em] text-gray-400 mb-3">Platform Fees</p>
 
@@ -1243,21 +1342,43 @@ function CheckoutInner() {
                       <span className="text-xs font-black text-gray-800">{formatPrice(printsiTaxEur)}</span>
                     </div>
 
-                    {/* 2.5% Buyer Protection */}
+                    {/* 2.5% (+ €0.35 on Stripe) Buyer Protection & Processing */}
                     <div className="flex justify-between items-center">
                       <div className="flex items-center gap-2">
-                        <span className="text-[10px] font-black bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-full">2.5%</span>
+                        <span className="text-[10px] font-black bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-full">
+                          {paymentMethod === 'stripe' ? '2.5% + €0.35' : '2.5%'}
+                        </span>
                         <span className="text-xs font-bold text-gray-600">Buyer Protection</span>
                       </div>
                       <span className="text-xs font-black text-gray-800">{formatPrice(buyerProtectionEur)}</span>
                     </div>
 
-                    {/* 1.5% Currency Conversion — only for non-EUR */}
+                    {/* 2.0% Currency Conversion — only for non-EUR on Stripe */}
+                    {paymentMethod === 'stripe' && isForeignCurrency && (
+                      <div className="flex justify-between items-center">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-black bg-orange-100 text-orange-700 px-2 py-0.5 rounded-full">2%</span>
+                          <span className="text-xs font-bold text-gray-600">Currency Conversion ({currency})</span>
+                        </div>
+                        <span className="text-xs font-black text-gray-800">{formatPrice(currencyConversionEur)}</span>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="bg-gray-50 rounded-2xl p-4 space-y-2.5 border border-gray-100">
+                    <p className="text-[10px] font-black uppercase tracking-[0.18em] text-gray-400 mb-3">Payment Processing Fees</p>
+                    <div className="flex justify-between items-center">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-black bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-full">2.5% + €0.35</span>
+                        <span className="text-xs font-bold text-gray-600">Card / Stripe Processing</span>
+                      </div>
+                      <span className="text-xs font-black text-gray-800">{formatPrice(buyerProtectionEur)}</span>
+                    </div>
                     {isForeignCurrency && (
                       <div className="flex justify-between items-center">
                         <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-black bg-orange-100 text-orange-700 px-2 py-0.5 rounded-full">1.5%</span>
-                          <span className="text-xs font-bold text-gray-600">Currency Conversion</span>
+                          <span className="text-[10px] font-black bg-orange-100 text-orange-700 px-2 py-0.5 rounded-full">2%</span>
+                          <span className="text-xs font-bold text-gray-600">Currency Conversion ({currency})</span>
                         </div>
                         <span className="text-xs font-black text-gray-800">{formatPrice(currencyConversionEur)}</span>
                       </div>
@@ -1269,7 +1390,7 @@ function CheckoutInner() {
                   <span className="text-sm font-black uppercase text-gray-900 tracking-tighter">Total</span>
                   <div className="text-right">
                     <p className="text-3xl font-black text-gray-900 tracking-tight leading-none mb-1">
-                      {isTopup ? formatPrice(numericTopup, true) : formatPrice(grandTotalEur ?? 0)}
+                      {formatPrice(grandTotalEur ?? 0)}
                     </p>
                     <p className="text-[9px] text-gray-400 font-bold uppercase tracking-widest">Including all fees</p>
                   </div>
@@ -1280,13 +1401,13 @@ function CheckoutInner() {
                 type="submit"
                 form="checkout-form"
                 onClick={(e) => { if (isTopup) handlePayment(e); }}
-                disabled={loading || (!isTopup && hasShippable && stableShippingOptions.length > 0 && !selectedShipping)}
+                disabled={loading || isBuyerCountryUnsupported || isShippingRouteUnsupported || (!isTopup && hasShippable && !selectedShipping)}
                 className="w-full mt-10 py-5 bg-gray-900 text-white rounded-[24px] font-black uppercase tracking-[0.2em] text-xs hover:bg-blue-600 transition-all shadow-2xl flex items-center justify-center gap-3 active:scale-95 disabled:opacity-50 disabled:grayscale"
               >
                 {loading ? <Loader2 className="animate-spin" size={20} /> : (
                   <>
                     {paymentMethod === 'balance' ? <Wallet size={18} /> : <CreditCard size={18} />}
-                    {isTopup ? 'Pay Now' : `Pay ${formatPrice(isTopup ? cartTotalEur : (grandTotalEur ?? 0))}`}
+                    {`Pay ${formatPrice(grandTotalEur ?? 0)}`}
                   </>
                 )}
               </button>

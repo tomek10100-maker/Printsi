@@ -8,28 +8,29 @@ import {
     Globe, User, Shield, Check, ChevronRight, ChevronLeft,
     Loader2, Coins, ScrollText, ChevronDown, CheckCircle2, X, MessageSquare,
 } from 'lucide-react';
-import { DHL_COUNTRIES } from '../lib/dhlRates';
+import {
+    SUPPORTED_PHYSICAL_COUNTRIES,
+    DIGITAL_ONLY_COUNTRIES,
+    SUPPORTED_CURRENCIES,
+    isPhysicalShippingSupported,
+    getCountryInfo,
+    getDefaultCurrencyForCountry,
+    notifyCountryInterest,
+} from '../lib/countryConfig';
 
 const supabase = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
 );
 
-const CURRENCIES = [
-    { code: 'EUR', label: '🇪🇺 Euro (€)' },
-    { code: 'PLN', label: '🇵🇱 Polish Zloty (PLN)' },
-    { code: 'CZK', label: '🇨🇿 Czech Koruna (Kč)' },
-    { code: 'HUF', label: '🇭🇺 Hungarian Forint (Ft)' },
-    { code: 'RON', label: '🇷🇴 Romanian Leu (lei)' },
-    { code: 'SEK', label: '🇸🇪 Swedish Krona (kr)' },
-];
+const CURRENCIES = SUPPORTED_CURRENCIES;
 
 const TOTAL_STEPS = 4;
 
 const TOS_SECTIONS = [
     {
         title: '§1. General Provisions and Definitions',
-        content: `These Terms of Service ("Terms") govern access to and use of the Printis online marketplace ("Platform"), available at printis.io, operated by Printis Global Ltd, 100 Innovation Ave, Suite 404, 00-000 Warsaw, Poland, NIP: 1234567890, e-mail: legal@printis.io ("Administrator").
+        content: `These Terms of Service ("Terms") govern access to and use of the Printis online marketplace ("Platform"), available at printis.store, operated by Tomasz Szmal, Cracow, Poland (unregistered business activity / działalność nierejestrowana under Art. 5 of the Polish Act on Entrepreneurs), e-mail: support@printis.store ("Administrator").
 
 Definitions:
 • User – any individual or legal entity accessing the Platform.
@@ -274,6 +275,18 @@ export default function OnboardingPage() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ email: user.email, name: fullName || 'New User' }),
             }).catch(() => {});
+
+            // Notify Printis team if user registered from a Digital-Only country
+            if (!isPhysicalShippingSupported(country)) {
+                notifyCountryInterest({
+                    countryCode: country,
+                    userEmail: user.email,
+                    userName: fullName || 'New User',
+                    userId: user.id,
+                    context: 'onboarding_signup',
+                }).catch(() => {});
+            }
+
             try {
                 sessionStorage.removeItem('printis_onboarding_draft');
             } catch (e) {}
@@ -403,11 +416,38 @@ export default function OnboardingPage() {
                                     <label className="block text-xs font-black text-gray-400 uppercase tracking-widest mb-3">Country / Region</label>
                                     <div className="relative">
                                         <Globe className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400" size={20} />
-                                        <select value={country} onChange={e => setCountry(e.target.value)} className="w-full p-4 pl-12 border-2 border-gray-100 bg-gray-50 rounded-2xl focus:border-blue-600 focus:bg-white outline-none transition-all font-bold text-gray-900 appearance-none cursor-pointer">
-                                            {DHL_COUNTRIES.map(c => (<option key={c.code} value={c.code}>{c.name}</option>))}
+                                        <select
+                                            value={country}
+                                            onChange={e => {
+                                                const newCountry = e.target.value;
+                                                setCountry(newCountry);
+                                                setLocalCurrency(getDefaultCurrencyForCountry(newCountry));
+                                            }}
+                                            className="w-full p-4 pl-12 border-2 border-gray-100 bg-gray-50 rounded-2xl focus:border-blue-600 focus:bg-white outline-none transition-all font-bold text-gray-900 appearance-none cursor-pointer"
+                                        >
+                                            <optgroup label="✅ Full Access — Physical Shipping, 3D Printing & Digital Files">
+                                                {SUPPORTED_PHYSICAL_COUNTRIES.map(c => (
+                                                    <option key={c.code} value={c.code}>{c.flag} {c.name}</option>
+                                                ))}
+                                            </optgroup>
+                                            <optgroup label="🌐 Digital 3D Files Only — Physical Shipping Coming Soon">
+                                                {DIGITAL_ONLY_COUNTRIES.map(c => (
+                                                    <option key={c.code} value={c.code}>{c.flag} {c.name} (Digital Files Only)</option>
+                                                ))}
+                                            </optgroup>
                                         </select>
                                         <div className="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none text-gray-400 font-bold text-xs">▼</div>
                                     </div>
+                                    {!isPhysicalShippingSupported(country) && (
+                                        <div className="mt-4 p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 space-y-1.5 animate-in fade-in duration-300">
+                                            <p className="text-xs font-black uppercase tracking-wider text-amber-800">
+                                                🌐 Digital 3D Files Mode in {getCountryInfo(country).name}
+                                            </p>
+                                            <p className="text-xs font-medium leading-relaxed text-amber-900/90">
+                                                Physical courier shipping and on-demand 3D printing are currently available in <strong>Poland, Germany, Czech Republic, and Italy</strong>. Your account will be created normally — you can immediately <strong>buy and publish 3D Digital Files</strong>, and our team will be notified of your interest so we can expand physical shipping to {getCountryInfo(country).name} next!
+                                            </p>
+                                        </div>
+                                    )}
                                 </div>
                                 <div>
                                     <label className="block text-xs font-black text-gray-400 uppercase tracking-widest mb-3">Preferred Currency</label>

@@ -1,9 +1,12 @@
 // ============================================================
-// Printis Shipping Calculator — Vinted Carrier Matrix
-// Calculates parcel size from print dimensions + 5cm buffer
-// Returns multiple carrier options with prices based on
-// destination country carrier availability
+// Printis Shipping Calculator — Furgonetka-Verified Rate Matrix
+// Active countries: PL, DE, CZ, IT (routes must start or end in PL)
+// Prices calibrated directly against Furgonetka API gross rates
+// with built-in +3% / min +1 PLN safety buffer so Printis never loses money.
 // ============================================================
+
+import { isFurgonetkaRouteSupported, normalizeCountryCode } from './countryConfig';
+import { applyShippingSafetyMarginPln, convertShippingPlnToEur } from './feeCalculator';
 
 export interface ShippingOption {
   id: string;
@@ -14,6 +17,8 @@ export interface ShippingOption {
   priceEur: number;
   deliveryDays: string;
   description: string;
+  serviceId?: number | null;
+  isPickup?: boolean;
 }
 
 export interface ParcelDimensions {
@@ -25,7 +30,7 @@ export interface ParcelDimensions {
 
 /**
  * Parse dimension string from DB (e.g. "Width: 120 mm, Height: 80 mm, Depth: 50 mm")
- * Returns [width, height, depth] in mm
+ * Returns [longest, medium, shortest] in mm
  */
 export function parseDimensionString(dimStr: string | null | undefined): [number, number, number] | null {
   if (!dimStr) return null;
@@ -36,14 +41,12 @@ export function parseDimensionString(dimStr: string | null | undefined): [number
     if (!isNaN(n)) nums.push(n);
   }
   if (nums.length < 3) return null;
-  // sort descending so we always get [longest, medium, shortest]
   nums.sort((a, b) => b - a);
   return [nums[0], nums[1], nums[2]];
 }
 
 /**
  * Add 5cm buffer to each dimension (convert mm→cm, add 5, return in cm)
- * and take the weight (default 500g if missing)
  */
 export function calculateParcel(
   dimsMm: [number, number, number] | null,
@@ -51,7 +54,6 @@ export function calculateParcel(
 ): ParcelDimensions {
   const BUFFER_CM = 5;
   if (!dimsMm) {
-    // Default small parcel if no dims available
     return { lengthCm: 20, widthCm: 15, heightCm: 10, weightGrams };
   }
   return {
@@ -62,16 +64,11 @@ export function calculateParcel(
   };
 }
 
-/**
- * Get volumetric weight (DHL uses: L×W×H / 5000 in kg)
- */
 function getChargeableWeightGrams(parcel: ParcelDimensions): number {
   const volumetricKg = (parcel.lengthCm * parcel.widthCm * parcel.heightCm) / 5000;
   const actualKg = parcel.weightGrams / 1000;
   return Math.max(volumetricKg, actualKg) * 1000;
 }
-
-// ─── CARRIER PRICE TABLES (PLN) ───────────────────────────────────────────────
 
 interface WeightTier {
   upTo1kg: number;
@@ -81,69 +78,53 @@ interface WeightTier {
   upTo31kg: number;
 }
 
-// ─── VINTED CARRIER AVAILABILITY MATRIX (from Poland) ─────────────────────────
-// Based on: https://www.vinted.pl — integrated shipping from PL
-//
-// Country     | InPost | DPD | DHL | ORLEN Paczka
-// PL          |   ✅   |  ✅ |  ✅ |     ✅
-// CZ          |   ✅   |  ✅ |  ✅ |     ❌
-// SK          |   ✅   |  ✅ |  ❌ |     ❌
-// HU          |   ✅   |  ✅ |  ❌ |     ❌
-// RO          |   ✅   |  ❌ |  ❌ |     ❌
-// HR          |   ✅   |  ❌ |  ❌ |     ❌
-// SI          |   ✅   |  ❌ |  ❌ |     ❌
-// LT          |   ❌   |  ✅ |  ❌ |     ❌
-// LV          |   ❌   |  ✅ |  ❌ |     ❌
-// EE          |   ❌   |  ✅ |  ❌ |     ❌
-// SE          |   ❌   |  ✅ |  ✅ |     ❌
-// FI          |   ❌   |  ✅ |  ❌ |     ❌
+// ─── FALLBACK RATE TABLES (RAW GROSS PLN — CALIBRATED FROM FURGONETKA API) ───
+// Safety buffer (+3%, min +1 PLN) is applied on top via applyShippingSafetyMarginPln()
 
-// ─── DOMESTIC RATES (PL → PL) ────────────────────────────────────────────────
+// 1. DOMESTIC PL -> PL (real production gross PLN equivalents)
+const PL_DOMESTIC_INPOST_LOCKER: WeightTier = { upTo1kg: 16.99, upTo5kg: 18.99, upTo10kg: 20.99, upTo20kg: 25.99, upTo31kg: 32.00 };
+const PL_DOMESTIC_INPOST_COURIER: WeightTier = { upTo1kg: 19.99, upTo5kg: 20.99, upTo10kg: 22.99, upTo20kg: 27.99, upTo31kg: 36.00 };
+const PL_DOMESTIC_ORLEN: WeightTier          = { upTo1kg: 12.99, upTo5kg: 14.99, upTo10kg: 17.99, upTo20kg: 21.99, upTo31kg: 26.00 };
+const PL_DOMESTIC_DPD: WeightTier            = { upTo1kg: 19.99, upTo5kg: 21.99, upTo10kg: 25.99, upTo20kg: 31.99, upTo31kg: 42.00 };
+const PL_DOMESTIC_DHL: WeightTier            = { upTo1kg: 23.99, upTo5kg: 25.99, upTo10kg: 28.99, upTo20kg: 33.99, upTo31kg: 45.00 };
+const PL_DOMESTIC_GLS: WeightTier            = { upTo1kg: 24.99, upTo5kg: 26.99, upTo10kg: 28.99, upTo20kg: 33.99, upTo31kg: 44.00 };
 
-const DHL_DOMESTIC_PL: WeightTier   = { upTo1kg: 14, upTo5kg: 18, upTo10kg: 24, upTo20kg: 32, upTo31kg: 48 };
-const INPOST_DOMESTIC_PL: WeightTier = { upTo1kg: 12, upTo5kg: 15, upTo10kg: 18, upTo20kg: 28, upTo31kg: 40 };
-const DPD_DOMESTIC_PL: WeightTier   = { upTo1kg: 13, upTo5kg: 16, upTo10kg: 22, upTo20kg: 30, upTo31kg: 45 };
-
-// ─── INTERNATIONAL RATE TIERS (PLN, from PL) ─────────────────────────────────
-
-// InPost international rates from PL (Furgonetka gross rates)
-const INPOST_INTERNATIONAL: Record<string, WeightTier> = {
-  CZ: { upTo1kg: 22.90, upTo5kg: 27.90, upTo10kg: 34.90, upTo20kg: 44.90, upTo31kg: 62.00 },
-  SK: { upTo1kg: 22.90, upTo5kg: 27.90, upTo10kg: 34.90, upTo20kg: 44.90, upTo31kg: 62.00 },
-  HU: { upTo1kg: 26.90, upTo5kg: 32.90, upTo10kg: 42.90, upTo20kg: 56.90, upTo31kg: 78.00 },
-  RO: { upTo1kg: 34.90, upTo5kg: 42.90, upTo10kg: 54.90, upTo20kg: 72.90, upTo31kg: 98.00 },
-  HR: { upTo1kg: 36.90, upTo5kg: 45.90, upTo10kg: 58.90, upTo20kg: 76.90, upTo31kg: 102.00 },
-  SI: { upTo1kg: 34.90, upTo5kg: 42.90, upTo10kg: 54.90, upTo20kg: 72.90, upTo31kg: 98.00 },
-  DE: { upTo1kg: 31.90, upTo5kg: 38.90, upTo10kg: 48.90, upTo20kg: 64.90, upTo31kg: 84.00 },
-  FR: { upTo1kg: 38.90, upTo5kg: 47.90, upTo10kg: 58.90, upTo20kg: 76.90, upTo31kg: 102.00 },
-  AT: { upTo1kg: 35.90, upTo5kg: 43.90, upTo10kg: 54.90, upTo20kg: 72.90, upTo31kg: 96.00 },
-  IT: { upTo1kg: 40.70, upTo5kg: 49.90, upTo10kg: 62.00, upTo20kg: 78.00, upTo31kg: 105.00 },
+// 2. EXPORT FROM POLAND: PL -> DE / CZ / IT (calibrated to Furgonetka API gross PLN)
+const EXPORT_INPOST_LOCKER: Record<string, WeightTier> = {
+  // Note: InPost International does NOT support Germany (DE)
+  CZ: { upTo1kg: 30.90, upTo5kg: 35.90, upTo10kg: 42.90, upTo20kg: 59.90, upTo31kg: 79.00 },
+  IT: { upTo1kg: 50.90, upTo5kg: 56.90, upTo10kg: 64.90, upTo20kg: 84.90, upTo31kg: 109.00 },
 };
 
-// DPD international rates from PL (Furgonetka gross rates)
-const DPD_INTERNATIONAL: Record<string, WeightTier> = {
-  CZ: { upTo1kg: 24.90, upTo5kg: 29.90, upTo10kg: 38.90, upTo20kg: 49.90, upTo31kg: 68.00 },
-  SK: { upTo1kg: 24.90, upTo5kg: 29.90, upTo10kg: 38.90, upTo20kg: 49.90, upTo31kg: 68.00 },
-  HU: { upTo1kg: 29.90, upTo5kg: 38.90, upTo10kg: 48.90, upTo20kg: 64.90, upTo31kg: 85.00 },
-  LT: { upTo1kg: 29.90, upTo5kg: 36.90, upTo10kg: 46.90, upTo20kg: 59.90, upTo31kg: 82.00 },
-  LV: { upTo1kg: 31.90, upTo5kg: 38.90, upTo10kg: 48.90, upTo20kg: 62.90, upTo31kg: 85.00 },
-  EE: { upTo1kg: 34.90, upTo5kg: 42.90, upTo10kg: 52.90, upTo20kg: 68.90, upTo31kg: 92.00 },
-  SE: { upTo1kg: 42.90, upTo5kg: 52.90, upTo10kg: 64.90, upTo20kg: 82.90, upTo31kg: 110.00 },
-  FI: { upTo1kg: 42.90, upTo5kg: 52.90, upTo10kg: 64.90, upTo20kg: 82.90, upTo31kg: 110.00 },
-  DE: { upTo1kg: 38.90, upTo5kg: 48.90, upTo10kg: 58.90, upTo20kg: 75.90, upTo31kg: 98.00 },
-  FR: { upTo1kg: 44.90, upTo5kg: 54.90, upTo10kg: 66.90, upTo20kg: 84.90, upTo31kg: 112.00 },
-  AT: { upTo1kg: 41.90, upTo5kg: 51.90, upTo10kg: 62.90, upTo20kg: 80.90, upTo31kg: 106.00 },
-  IT: { upTo1kg: 48.60, upTo5kg: 58.90, upTo10kg: 69.90, upTo20kg: 89.90, upTo31kg: 118.00 },
+const EXPORT_DPD: Record<string, WeightTier> = {
+  DE: { upTo1kg: 68.00, upTo5kg: 82.00, upTo10kg: 85.00, upTo20kg: 99.00, upTo31kg: 125.00 },
+  CZ: { upTo1kg: 57.00, upTo5kg: 72.00, upTo10kg: 75.00, upTo20kg: 92.00, upTo31kg: 115.00 },
+  IT: { upTo1kg: 134.00, upTo5kg: 136.00, upTo10kg: 140.00, upTo20kg: 155.00, upTo31kg: 185.00 },
 };
 
-// DHL international rates from PL (for Vinted-available countries only: CZ, SE)
-const DHL_INTERNATIONAL_VINTED: Record<string, WeightTier> = {
-  CZ: { upTo1kg: 30, upTo5kg: 39.67, upTo10kg: 47.65, upTo20kg: 54.67, upTo31kg: 73.95 },
-  SE: { upTo1kg: 45, upTo5kg: 67.17, upTo10kg: 80.68, upTo20kg: 92.55, upTo31kg: 125.22 },
-  DE: { upTo1kg: 35, upTo5kg: 45.00, upTo10kg: 55.00, upTo20kg: 70.00, upTo31kg: 90.00 },
-  FR: { upTo1kg: 40, upTo5kg: 50.00, upTo10kg: 60.00, upTo20kg: 75.00, upTo31kg: 95.00 },
-  AT: { upTo1kg: 38, upTo5kg: 48.00, upTo10kg: 58.00, upTo20kg: 72.00, upTo31kg: 92.00 },
-  IT: { upTo1kg: 45, upTo5kg: 55.00, upTo10kg: 65.00, upTo20kg: 80.00, upTo31kg: 100.00 },
+const EXPORT_GLS: Record<string, WeightTier> = {
+  DE: { upTo1kg: 60.00, upTo5kg: 73.00, upTo10kg: 78.00, upTo20kg: 116.00, upTo31kg: 145.00 },
+  CZ: { upTo1kg: 62.00, upTo5kg: 65.00, upTo10kg: 68.00, upTo20kg: 94.00, upTo31kg: 120.00 },
+  IT: { upTo1kg: 90.00, upTo5kg: 114.00, upTo10kg: 125.00, upTo20kg: 229.00, upTo31kg: 275.00 },
+};
+
+const EXPORT_FEDEX: Record<string, WeightTier> = {
+  DE: { upTo1kg: 72.00, upTo5kg: 75.00, upTo10kg: 129.00, upTo20kg: 189.00, upTo31kg: 235.00 },
+  CZ: { upTo1kg: 72.00, upTo5kg: 75.00, upTo10kg: 129.00, upTo20kg: 189.00, upTo31kg: 235.00 },
+  IT: { upTo1kg: 131.00, upTo5kg: 135.00, upTo10kg: 140.00, upTo20kg: 160.00, upTo31kg: 210.00 },
+};
+
+// 3. IMPORT TO POLAND: DE / CZ / IT -> PL (Furgonetka API supports DPD & GLS door-to-door only)
+const IMPORT_DPD: Record<string, WeightTier> = {
+  DE: { upTo1kg: 100.00, upTo5kg: 102.00, upTo10kg: 105.00, upTo20kg: 112.00, upTo31kg: 140.00 },
+  CZ: { upTo1kg: 89.00, upTo5kg: 92.00, upTo10kg: 95.00, upTo20kg: 99.00, upTo31kg: 125.00 },
+  IT: { upTo1kg: 231.00, upTo5kg: 235.00, upTo10kg: 240.00, upTo20kg: 252.00, upTo31kg: 295.00 },
+};
+
+const IMPORT_GLS: Record<string, WeightTier> = {
+  DE: { upTo1kg: 109.00, upTo5kg: 122.00, upTo10kg: 126.00, upTo20kg: 165.00, upTo31kg: 205.00 },
+  CZ: { upTo1kg: 111.00, upTo5kg: 114.00, upTo10kg: 117.00, upTo20kg: 143.00, upTo31kg: 180.00 },
+  IT: { upTo1kg: 139.00, upTo5kg: 163.00, upTo10kg: 174.00, upTo20kg: 278.00, upTo31kg: 330.00 },
 };
 
 function getWeightPrice(tier: WeightTier, weightGrams: number): number | null {
@@ -153,200 +134,222 @@ function getWeightPrice(tier: WeightTier, weightGrams: number): number | null {
   if (kg <= 10) return tier.upTo10kg;
   if (kg <= 20) return tier.upTo20kg;
   if (kg <= 31) return tier.upTo31kg;
-  return null; // too heavy
+  return null;
+}
+
+function makeOption(
+  rawPln: number,
+  plnToEurRate: number,
+  meta: Omit<ShippingOption, 'pricePln' | 'priceEur'>
+): ShippingOption {
+  const pricePln = applyShippingSafetyMarginPln(rawPln);
+  const priceEur = convertShippingPlnToEur(pricePln, plnToEurRate);
+  return { ...meta, pricePln, priceEur };
 }
 
 /**
- * Main function — returns all available shipping options for a given route and parcel.
- * Enforces Vinted carrier availability matrix for PL origin.
+ * Fallback static shipping calculator (used when Furgonetka live API is unreachable).
+ * Strictly enforces active countries (PL, DE, CZ, IT) and Furgonetka's PL-anchor rule.
  */
 export function getShippingOptions(
-  fromCode: string,
-  toCode: string,
+  fromCodeRaw: string,
+  toCodeRaw: string,
   parcel: ParcelDimensions,
   plnToEurRate: number = 4.25
 ): ShippingOption[] {
+  const fromCode = normalizeCountryCode(fromCodeRaw);
+  const toCode = normalizeCountryCode(toCodeRaw);
+
+  if (!isFurgonetkaRouteSupported(fromCode, toCode)) {
+    return [];
+  }
+
   const chargeableGrams = getChargeableWeightGrams(parcel);
   const options: ShippingOption[] = [];
-  const isDomestic = fromCode === toCode && fromCode === 'PL';
 
-  // ── DOMESTIC (PL → PL) ──────────────────────────────────────────────────
-  if (isDomestic) {
-    // Furgonetka domestic
-    const dhlPrice = getWeightPrice(DHL_DOMESTIC_PL, chargeableGrams);
-    if (dhlPrice !== null) {
-      options.push({
-        id: 'dhl_domestic',
-        carrier: 'Furgonetka.pl',
-        service: 'Furgonetka Courier',
-        icon: '📦',
-        pricePln: dhlPrice,
-        priceEur: Math.round((dhlPrice / plnToEurRate) * 100) / 100,
-        deliveryDays: '1-2',
-        description: 'Door-to-door delivery',
-      });
-      options.push({
-        id: 'dhl_pop',
-        carrier: 'Furgonetka.pl',
-        service: 'Furgonetka Point / Box',
-        icon: '📦',
-        pricePln: Math.max(10, dhlPrice - 1),
-        priceEur: Math.round((Math.max(10, dhlPrice - 1) / plnToEurRate) * 100) / 100,
-        deliveryDays: '1-2',
-        description: 'Parcel locker / Pickup point',
-      });
-    }
-
-    // DPD domestic
-    const dpdPrice = getWeightPrice(DPD_DOMESTIC_PL, chargeableGrams);
-    if (dpdPrice !== null) {
-      options.push({
-        id: 'dpd_domestic',
-        carrier: 'DPD',
-        service: 'DPD Classic',
-        icon: '🔴',
-        pricePln: dpdPrice,
-        priceEur: Math.round((dpdPrice / plnToEurRate) * 100) / 100,
-        deliveryDays: '1-2',
-        description: 'Door-to-door delivery',
-      });
-      options.push({
-        id: 'dpd_pickup',
-        carrier: 'DPD',
-        service: 'DPD Pickup Station',
-        icon: '🔴',
-        pricePln: Math.max(10, dpdPrice - 1),
-        priceEur: Math.round((Math.max(10, dpdPrice - 1) / plnToEurRate) * 100) / 100,
-        deliveryDays: '1-2',
-        description: 'Parcel locker / Pickup point',
-      });
-    }
-
-    // InPost domestic (max 25kg)
+  // ── 1. DOMESTIC (PL → PL) ────────────────────────────────────────────────
+  if (fromCode === 'PL' && toCode === 'PL') {
     if (chargeableGrams <= 25000) {
-      const inpostPrice = getWeightPrice(INPOST_DOMESTIC_PL, chargeableGrams);
-      if (inpostPrice !== null) {
-        options.push({
+      const inpostLocker = getWeightPrice(PL_DOMESTIC_INPOST_LOCKER, chargeableGrams);
+      if (inpostLocker !== null) {
+        options.push(makeOption(inpostLocker, plnToEurRate, {
           id: 'inpost_paczkomat',
           carrier: 'InPost',
           service: 'Paczkomat',
           icon: '🟢',
-          pricePln: inpostPrice,
-          priceEur: Math.round((inpostPrice / plnToEurRate) * 100) / 100,
           deliveryDays: '1-2',
           description: 'Parcel locker pickup',
-        });
+          isPickup: true,
+        }));
+      }
+      const inpostCourier = getWeightPrice(PL_DOMESTIC_INPOST_COURIER, chargeableGrams);
+      if (inpostCourier !== null) {
+        options.push(makeOption(inpostCourier, plnToEurRate, {
+          id: 'inpost_kurier',
+          carrier: 'InPost',
+          service: 'InPost Kurier',
+          icon: '🟢',
+          deliveryDays: '1-2',
+          description: 'Door-to-door delivery',
+          isPickup: false,
+        }));
       }
     }
 
-    // Orlen Paczka (PL domestic only)
-    if (chargeableGrams <= 30000) {
-      const orlenPrice = chargeableGrams <= 1000 ? 9.99 : chargeableGrams <= 5000 ? 12.99 : 15.99;
-      options.push({
-        id: 'orlen_paczka',
-        carrier: 'Orlen',
-        service: 'Orlen Paczka',
-        icon: '🟠',
-        pricePln: orlenPrice,
-        priceEur: Math.round((orlenPrice / plnToEurRate) * 100) / 100,
-        deliveryDays: '1-3',
-        description: 'Parcel locker / Pickup point',
-      });
-    }
-  }
-  // ── INTERNATIONAL (PL → abroad) ─────────────────────────────────────────
-  else if (fromCode === 'PL') {
-    // InPost international
-    const inpostTier = INPOST_INTERNATIONAL[toCode] || { upTo1kg: 25, upTo5kg: 30, upTo10kg: 40, upTo20kg: 55, upTo31kg: 75 };
-    const inpostPrice = getWeightPrice(inpostTier, chargeableGrams);
-    if (inpostPrice !== null) {
-      options.push({
-        id: 'inpost_paczkomat',
-        carrier: 'InPost',
-        service: 'InPost International',
-        icon: '🟢',
-        pricePln: inpostPrice,
-        priceEur: Math.round((inpostPrice / plnToEurRate) * 100) / 100,
-        deliveryDays: toCode === 'CZ' || toCode === 'SK' ? '2-3' : '3-5',
-        description: 'Parcel locker / Pickup point',
-      });
+    if (chargeableGrams <= 20000) {
+      const orlen = getWeightPrice(PL_DOMESTIC_ORLEN, chargeableGrams);
+      if (orlen !== null) {
+        options.push(makeOption(orlen, plnToEurRate, {
+          id: 'orlen_paczka',
+          carrier: 'Orlen',
+          service: 'Orlen Paczka',
+          icon: '🟠',
+          deliveryDays: '1-3',
+          description: 'Parcel locker / Pickup point',
+          isPickup: true,
+        }));
+      }
     }
 
-    // DPD international
-    const dpdTier = DPD_INTERNATIONAL[toCode] || { upTo1kg: 30, upTo5kg: 40, upTo10kg: 50, upTo20kg: 65, upTo31kg: 85 };
-    const dpdPrice = getWeightPrice(dpdTier, chargeableGrams);
-    if (dpdPrice !== null) {
-      options.push({
-        id: 'dpd_international',
+    const dpd = getWeightPrice(PL_DOMESTIC_DPD, chargeableGrams);
+    if (dpd !== null) {
+      options.push(makeOption(dpd, plnToEurRate, {
+        id: 'dpd_domestic',
         carrier: 'DPD',
-        service: 'DPD International',
+        service: 'DPD Classic',
         icon: '🔴',
-        pricePln: dpdPrice,
-        priceEur: Math.round((dpdPrice / plnToEurRate) * 100) / 100,
-        deliveryDays: ['CZ', 'SK', 'HU'].includes(toCode) ? '2-3' : ['LT', 'LV', 'EE'].includes(toCode) ? '3-4' : '4-6',
+        deliveryDays: '1-2',
         description: 'Door-to-door delivery',
-      });
-      options.push({
-        id: 'dpd_pickup',
-        carrier: 'DPD',
-        service: 'DPD Pickup Point',
-        icon: '🔴',
-        pricePln: Math.max(15, dpdPrice - 2),
-        priceEur: Math.round((Math.max(15, dpdPrice - 2) / plnToEurRate) * 100) / 100,
-        deliveryDays: ['CZ', 'SK', 'HU'].includes(toCode) ? '2-4' : ['LT', 'LV', 'EE'].includes(toCode) ? '3-5' : '4-7',
-        description: 'Parcel locker / Pickup point',
-      });
+        isPickup: false,
+      }));
     }
 
-    // Furgonetka international
-    const dhlTier = DHL_INTERNATIONAL_VINTED[toCode] || { upTo1kg: 40, upTo5kg: 50, upTo10kg: 60, upTo20kg: 80, upTo31kg: 100 };
-    const dhlPrice = getWeightPrice(dhlTier, chargeableGrams);
-    if (dhlPrice !== null) {
-      options.push({
-        id: 'dhl_international',
-        carrier: 'Furgonetka.pl',
-        service: 'Furgonetka Express',
+    const dhl = getWeightPrice(PL_DOMESTIC_DHL, chargeableGrams);
+    if (dhl !== null) {
+      options.push(makeOption(dhl, plnToEurRate, {
+        id: 'dhl_domestic',
+        carrier: 'DHL',
+        service: 'DHL Courier',
         icon: '📦',
-        pricePln: dhlPrice,
-        priceEur: Math.round((dhlPrice / plnToEurRate) * 100) / 100,
-        deliveryDays: toCode === 'CZ' ? '2-3' : '4-6',
-        description: 'International door-to-door',
-      });
-      options.push({
-        id: 'dhl_pop',
-        carrier: 'Furgonetka.pl',
-        service: 'Furgonetka Point / Box',
-        icon: '📦',
-        pricePln: Math.max(15, dhlPrice - 2),
-        priceEur: Math.round((Math.max(15, dhlPrice - 2) / plnToEurRate) * 100) / 100,
-        deliveryDays: toCode === 'CZ' ? '2-3' : '4-6',
-        description: 'Parcel locker / Pickup point',
-      });
+        deliveryDays: '1-2',
+        description: 'Door-to-door delivery',
+        isPickup: false,
+      }));
     }
 
-    // Orlen Paczka
-    if (chargeableGrams <= 30000) {
-      const orlenPrice = chargeableGrams <= 1000 ? 19.99 : chargeableGrams <= 5000 ? 25.99 : 35.99;
-      options.push({
-        id: 'orlen_paczka',
-        carrier: 'Orlen',
-        service: 'Orlen Paczka',
-        icon: '🟠',
-        pricePln: orlenPrice,
-        priceEur: Math.round((orlenPrice / plnToEurRate) * 100) / 100,
-        deliveryDays: '3-6',
-        description: 'Parcel locker / Pickup point',
-      });
+    const gls = getWeightPrice(PL_DOMESTIC_GLS, chargeableGrams);
+    if (gls !== null) {
+      options.push(makeOption(gls, plnToEurRate, {
+        id: 'gls_domestic',
+        carrier: 'GLS',
+        service: 'GLS Courier',
+        icon: '🔵',
+        deliveryDays: '1-2',
+        description: 'Door-to-door delivery',
+        isPickup: false,
+      }));
+    }
+  }
+  // ── 2. EXPORT FROM POLAND (PL → DE / CZ / IT) ───────────────────────────
+  else if (fromCode === 'PL') {
+    if (EXPORT_INPOST_LOCKER[toCode] && chargeableGrams <= 25000) {
+      const inpost = getWeightPrice(EXPORT_INPOST_LOCKER[toCode], chargeableGrams);
+      if (inpost !== null) {
+        options.push(makeOption(inpost, plnToEurRate, {
+          id: 'inpost_paczkomat',
+          carrier: 'InPost',
+          service: 'InPost International',
+          icon: '🟢',
+          deliveryDays: toCode === 'CZ' ? '2-3' : '3-5',
+          description: 'Parcel locker / Pickup point',
+          isPickup: true,
+        }));
+      }
+    }
+
+    if (EXPORT_GLS[toCode]) {
+      const gls = getWeightPrice(EXPORT_GLS[toCode], chargeableGrams);
+      if (gls !== null) {
+        options.push(makeOption(gls, plnToEurRate, {
+          id: 'gls_domestic',
+          carrier: 'GLS',
+          service: 'GLS EuroBusiness',
+          icon: '🔵',
+          deliveryDays: toCode === 'IT' ? '3-5' : '2-4',
+          description: 'International door-to-door',
+          isPickup: false,
+        }));
+      }
+    }
+
+    if (EXPORT_DPD[toCode]) {
+      const dpd = getWeightPrice(EXPORT_DPD[toCode], chargeableGrams);
+      if (dpd !== null) {
+        options.push(makeOption(dpd, plnToEurRate, {
+          id: 'dpd_international',
+          carrier: 'DPD',
+          service: 'DPD International',
+          icon: '🔴',
+          deliveryDays: toCode === 'IT' ? '3-5' : '2-4',
+          description: 'International door-to-door',
+          isPickup: false,
+        }));
+      }
+    }
+
+    if (EXPORT_FEDEX[toCode]) {
+      const fedex = getWeightPrice(EXPORT_FEDEX[toCode], chargeableGrams);
+      if (fedex !== null) {
+        options.push(makeOption(fedex, plnToEurRate, {
+          id: 'fedex_domestic',
+          carrier: 'FedEx',
+          service: 'FedEx International',
+          icon: '🟣',
+          deliveryDays: '2-4',
+          description: 'International door-to-door',
+          isPickup: false,
+        }));
+      }
+    }
+  }
+  // ── 3. IMPORT TO POLAND (DE / CZ / IT → PL) ─────────────────────────────
+  else if (toCode === 'PL') {
+    if (IMPORT_DPD[fromCode]) {
+      const dpd = getWeightPrice(IMPORT_DPD[fromCode], chargeableGrams);
+      if (dpd !== null) {
+        options.push(makeOption(dpd, plnToEurRate, {
+          id: 'dpd_international',
+          carrier: 'DPD',
+          service: 'DPD International',
+          icon: '🔴',
+          deliveryDays: fromCode === 'IT' ? '3-5' : '2-4',
+          description: 'International door-to-door',
+          isPickup: false,
+        }));
+      }
+    }
+
+    if (IMPORT_GLS[fromCode]) {
+      const gls = getWeightPrice(IMPORT_GLS[fromCode], chargeableGrams);
+      if (gls !== null) {
+        options.push(makeOption(gls, plnToEurRate, {
+          id: 'gls_domestic',
+          carrier: 'GLS',
+          service: 'GLS International',
+          icon: '🔵',
+          deliveryDays: fromCode === 'IT' ? '3-5' : '2-4',
+          description: 'International door-to-door',
+          isPickup: false,
+        }));
+      }
     }
   }
 
-  // Sort by price
   return options.sort((a, b) => a.pricePln - b.pricePln);
 }
 
 /**
  * Map a ShippingOption (or generic option object) to its seller delivery Courier ID
- * (e.g. 'InPost', 'DPD', 'DHL', 'Orlen', 'Poczta', 'UPS', 'FedEx', 'GLS', 'Geis', 'Ambro')
  */
 export function getCourierIdForOption(option: { id?: string; carrier?: string; service?: string }): string {
   const carrier = (option.carrier || '').toLowerCase();
@@ -386,7 +389,5 @@ export function filterOptionsByDisabledCouriers(
     return true;
   });
 
-  // If filtering removed all options (safety fallback), return original options so checkout is not bricked
   return filtered.length > 0 ? filtered : options;
 }
-

@@ -82,17 +82,25 @@ export async function POST(req: Request) {
             selected_point: selectedPoint || null
         };
 
-        const orderAmount = session?.amount_total ? session.amount_total / 100 : (Number(totalEur) || 0);
+        const metaTotalEur = Number(session?.metadata?.total_eur);
+        const metaRate = Number(session?.metadata?.exchange_rate) || 1;
+        const metaShippingEur = Number(session?.metadata?.shipping_cost_eur);
+        const orderAmount = (metaTotalEur > 0)
+            ? metaTotalEur
+            : session?.amount_total
+                ? (session.amount_total / 100) / (metaRate > 0 ? metaRate : 1)
+                : (Number(totalEur) || 0);
+        const resolvedShippingEur = (metaShippingEur > 0) ? metaShippingEur : (Number(shippingCostEur) || 0);
 
-        // 1. Create order
+        // 1. Create order (total_amount is ALWAYS stored in EUR internally)
         const { data: newOrder, error: orderError } = await supabase
             .from('orders')
             .insert({
                 buyer_id: userId,
-                total_amount: orderAmount,
+                total_amount: Math.round(orderAmount * 100) / 100,
                 status: 'paid',
                 stripe_payment_intent_id: sessionId,
-                shipping_cost_eur: Number(shippingCostEur) || 0,
+                shipping_cost_eur: Math.round(resolvedShippingEur * 100) / 100,
                 shipping_address: shippingAddress,
             })
             .select()

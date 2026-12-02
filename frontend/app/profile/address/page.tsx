@@ -6,7 +6,14 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { ArrowLeft, Save, MapPin, Loader2, Phone, Globe } from 'lucide-react';
 
-import { DHL_COUNTRIES, countryNameToCode } from '@/app/lib/dhlRates';
+import {
+  SUPPORTED_PHYSICAL_COUNTRIES,
+  DIGITAL_ONLY_COUNTRIES,
+  isPhysicalShippingSupported,
+  getCountryInfo,
+  normalizeCountryCode,
+  notifyCountryInterest,
+} from '@/app/lib/countryConfig';
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -45,18 +52,13 @@ export default function AddressPage() {
         .single();
 
       if (profile) {
-        // Resolve country name from ISO code ('FR' -> 'France') or use stored string
-        let rawCountry = profile.country || profile.country_code || 'PL';
-        if (rawCountry.length === 2) {
-          const match = DHL_COUNTRIES.find(c => c.code.toUpperCase() === rawCountry.toUpperCase());
-          if (match) rawCountry = match.name;
-        }
+        const normalizedCode = normalizeCountryCode(profile.country || profile.country_code || 'PL');
 
         setFormData({
           address: profile.address || '',
           city: profile.city || '',
           zip_code: profile.zip_code || '',
-          country: rawCountry || 'Poland',
+          country: normalizedCode,
           phone_number: profile.phone_number || profile.phone || ''
         });
       }
@@ -71,14 +73,14 @@ export default function AddressPage() {
     setSaving(true);
 
     try {
-      const code = countryNameToCode(formData.country) || (formData.country.length === 2 ? formData.country.toUpperCase() : 'PL');
+      const code = normalizeCountryCode(formData.country);
       const { error } = await supabase
         .from('profiles')
         .update({
           address: formData.address,
           city: formData.city,
           zip_code: formData.zip_code,
-          country: formData.country,
+          country: code,
           country_code: code,
           phone_number: formData.phone_number,
           phone: formData.phone_number,
@@ -87,6 +89,14 @@ export default function AddressPage() {
         .eq('id', user.id);
 
       if (error) throw error;
+      if (!isPhysicalShippingSupported(code)) {
+        notifyCountryInterest({
+          countryCode: code,
+          userEmail: user?.email,
+          userId: user?.id,
+          context: 'profile_address',
+        }).catch(() => {});
+      }
       alert('Address saved successfully!');
       router.push('/profile'); // Go back to profile after saving
     } catch (error: any) {
@@ -183,9 +193,16 @@ export default function AddressPage() {
                   onChange={handleChange}
                   className="w-full p-4 pl-12 bg-gray-50 border border-gray-200 rounded-xl font-bold text-gray-900 outline-none focus:border-blue-500 transition-all appearance-none"
                 >
-                  {DHL_COUNTRIES.map(c => (
-                    <option key={c.code} value={c.name}>{c.name}</option>
-                  ))}
+                  <optgroup label="✅ Active Physical Shipping Countries">
+                    {SUPPORTED_PHYSICAL_COUNTRIES.map(c => (
+                      <option key={c.code} value={c.code}>{c.flag} {c.name}</option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="🌐 Digital 3D Files Only (Shipping Coming Soon)">
+                    {DIGITAL_ONLY_COUNTRIES.map(c => (
+                      <option key={c.code} value={c.code}>{c.flag} {c.name} (Digital Only)</option>
+                    ))}
+                  </optgroup>
                 </select>
               </div>
             </div>

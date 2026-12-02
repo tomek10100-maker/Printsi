@@ -7,22 +7,23 @@ import {
   User, Shield, LayoutGrid, LogOut, Check, ChevronRight, Eye, Trash2, Globe, Menu, X, Coins, AlertCircle, Loader2, MapPin, UploadCloud, CheckCircle2,
 } from 'lucide-react';
 import { useCurrency } from '../../context/CurrencyContext';
-import { DHL_COUNTRIES } from '../lib/dhlRates';
+import {
+  SUPPORTED_PHYSICAL_COUNTRIES,
+  DIGITAL_ONLY_COUNTRIES,
+  SUPPORTED_CURRENCIES,
+  isPhysicalShippingSupported,
+  getCountryInfo,
+  normalizeCountryCode,
+  notifyCountryInterest,
+} from '../lib/countryConfig';
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
 );
 
-// Waluty krajów obsługiwanych przez Vinted (wysyłka z PL)
-const CURRENCIES = [
-  { code: 'EUR', label: '🇪🇺 Euro (€)' },
-  { code: 'PLN', label: '🇵🇱 Polish Zloty (PLN)' },
-  { code: 'CZK', label: '🇨🇿 Czech Koruna (Kč)' },
-  { code: 'HUF', label: '🇭🇺 Hungarian Forint (Ft)' },
-  { code: 'RON', label: '🇷🇴 Romanian Leu (lei)' },
-  { code: 'SEK', label: '🇸🇪 Swedish Krona (kr)' },
-];
+// Supported launch currencies: EUR, PLN, CZK (matching PL, DE, CZ, IT)
+const CURRENCIES = SUPPORTED_CURRENCIES;
 
 export default function SettingsPage() {
   const router = useRouter();
@@ -73,7 +74,7 @@ export default function SettingsPage() {
         setFullName(profile.full_name || '');
         setBio(profile.bio || '');
         setRoles(profile.roles || ['customer']);
-        setCountry(profile.country || 'PL');
+        setCountry(normalizeCountryCode(profile.country || 'PL'));
         setAvatarUrl(profile.avatar_url || '');
       }
       setLoading(false);
@@ -135,6 +136,16 @@ export default function SettingsPage() {
 
       const { error } = await supabase.from('profiles').upsert(updates);
       if (error) throw error;
+
+      if (!isPhysicalShippingSupported(country)) {
+        notifyCountryInterest({
+          countryCode: country,
+          userEmail: user?.email,
+          userName: fullName,
+          userId: user?.id,
+          context: 'settings_region_change',
+        }).catch(() => {});
+      }
       
       setSaveSuccess(true);
       setTimeout(() => {
@@ -529,24 +540,33 @@ export default function SettingsPage() {
                     disabled={saving}
                     className="w-full p-4 pl-12 bg-gray-50 border-2 border-gray-100 rounded-2xl font-bold outline-none focus:border-blue-600 focus:bg-white transition-all appearance-none cursor-pointer text-gray-900 disabled:opacity-50"
                   >
-                    {DHL_COUNTRIES.map((c) => {
-                      const codePoints = c.code
-                        .toUpperCase()
-                        .split('')
-                        .map(char => 127397 + char.charCodeAt(0));
-                      let flag = '';
-                      try {
-                        flag = String.fromCodePoint(...codePoints);
-                      } catch (e) {}
-                      return (
+                    <optgroup label="✅ Full Access — Physical Shipping, 3D Printing & Digital Files">
+                      {SUPPORTED_PHYSICAL_COUNTRIES.map((c) => (
                         <option key={c.code} value={c.code}>
-                          {flag} {c.name} ({c.code})
+                          {c.flag} {c.name} ({c.code})
                         </option>
-                      );
-                    })}
+                      ))}
+                    </optgroup>
+                    <optgroup label="🌐 Digital 3D Files Only — Physical Shipping Coming Soon">
+                      {DIGITAL_ONLY_COUNTRIES.map((c) => (
+                        <option key={c.code} value={c.code}>
+                          {c.flag} {c.name} ({c.code}) — Digital Files Only
+                        </option>
+                      ))}
+                    </optgroup>
                   </select>
                   <div className="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none text-gray-400 font-bold text-xs">▼</div>
                 </div>
+                {!isPhysicalShippingSupported(country) && (
+                  <div className="mt-4 max-w-lg p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 space-y-1">
+                    <p className="text-xs font-black uppercase tracking-wider text-amber-800">
+                      🌐 Digital 3D Files Mode ({getCountryInfo(country).name})
+                    </p>
+                    <p className="text-xs font-medium leading-relaxed text-amber-900/90">
+                      Physical courier shipping &amp; 3D printing are currently active in <strong>Poland, Germany, Czech Republic, and Italy</strong>. In {getCountryInfo(country).name}, you can freely buy and publish <strong>3D Digital Files</strong>. Saving this region notifies our team of your interest!
+                    </p>
+                  </div>
+                )}
               </div>
             </div>
 

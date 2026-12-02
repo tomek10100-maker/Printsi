@@ -15,6 +15,12 @@ import {
 import { useCurrency } from '../../context/CurrencyContext';
 import { calculate3DModelQuoteFromBuffer, QuoteResult } from './stlQuote';
 import ColorPickerInput from '../components/ColorPickerInput';
+import {
+  isPhysicalShippingSupported,
+  getCountryInfo,
+  normalizeCountryCode,
+  notifyCountryInterest,
+} from '../lib/countryConfig';
 
 const BUCKET_NAME = 'printsi-files1';
 const supabase = createClient(
@@ -196,6 +202,8 @@ export default function AddOfferPage() {
     }
   }, []);
   const [userRoles, setUserRoles] = useState<string[]>([]);
+  const [userCountry, setUserCountry] = useState<string>('PL');
+  const [interestNotified, setInterestNotified] = useState(false);
   const [pricingMode, setPricingMode] = useState<'auto' | 'manual'>('auto');
 
   // Common
@@ -480,7 +488,10 @@ export default function AddOfferPage() {
     supabase.auth.getUser().then(async ({ data: { user } }) => {
       if (!user) { router.push('/login'); return; }
       setUser(user);
-      const { data: profile } = await supabase.from('profiles').select('roles').eq('id', user.id).single();
+      const { data: profile } = await supabase.from('profiles').select('roles, country').eq('id', user.id).single();
+      if (profile?.country) {
+        setUserCountry(normalizeCountryCode(profile.country));
+      }
       if (profile?.roles) {
         setUserRoles(profile.roles);
         if (profile.roles.includes('printer')) {
@@ -679,6 +690,17 @@ export default function AddOfferPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
+    if ((category === 'physical' || category === 'job') && !isPhysicalShippingSupported(userCountry)) {
+      const cInfo = getCountryInfo(userCountry);
+      setFormError(`Physical shipping and 3D printing aren't available in ${cInfo.name} yet. Currently active in Poland, Germany, Czech Republic, and Italy. You can publish Digital 3D Files right away!`);
+      notifyCountryInterest({
+        countryCode: userCountry,
+        userEmail: user?.email,
+        userId: user?.id,
+        context: `upload_${category}_blocked`,
+      }).catch(() => {});
+      return;
+    }
     if (!title) { setFormError('Title is required.'); return; }
     if (previewImages.length < 1) { setFormError('Please upload at least 1 photo.'); return; }
     if ((category === 'digital' || category === 'job') && !projectFile) { setFormError('3D File is required.'); return; }
@@ -938,28 +960,80 @@ export default function AddOfferPage() {
             </div>
           </div>
 
+          {/* Digital-Only Country Notice Banner */}
+          {!isPhysicalShippingSupported(userCountry) && (
+            <div className="mx-6 md:mx-8 mt-6 p-5 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <p className="text-xs font-black uppercase tracking-wider text-amber-800">
+                  🌐 Digital 3D Files Mode in {getCountryInfo(userCountry).flag} {getCountryInfo(userCountry).name}
+                </p>
+                <p className="text-xs font-medium text-amber-900/90 leading-relaxed">
+                  Physical courier shipping &amp; 3D printing are currently available in <strong>Poland, Germany, Czech Republic, and Italy</strong>. In your region, you can freely <strong>publish and sell Digital 3D Files</strong> right now!
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  await notifyCountryInterest({
+                    countryCode: userCountry,
+                    userEmail: user?.email,
+                    userId: user?.id,
+                    context: 'upload_country_request_button',
+                  });
+                  setInterestNotified(true);
+                }}
+                className="shrink-0 px-4 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-[11px] font-black uppercase tracking-wider transition-all shadow-sm"
+              >
+                {interestNotified ? '✓ Interest Noted!' : 'Request My Country'}
+              </button>
+            </div>
+          )}
+
           {/* 3 Main Selection Cards */}
           <div className="p-6 md:p-8 grid grid-cols-1 md:grid-cols-3 gap-6">
             
             {/* Card 1: Print Request */}
             <div 
-              onClick={() => { setCategory('job'); setPreviewImages([]); }}
-              className="group relative bg-gradient-to-b from-blue-50/50 to-indigo-50/30 border-2 border-blue-200 hover:border-blue-500 rounded-3xl p-6 flex flex-col justify-between transition-all duration-300 hover:shadow-xl hover:shadow-blue-100 cursor-pointer"
+              onClick={() => {
+                if (!isPhysicalShippingSupported(userCountry)) {
+                  notifyCountryInterest({
+                    countryCode: userCountry,
+                    userEmail: user?.email,
+                    userId: user?.id,
+                    context: 'upload_job_click',
+                  }).catch(() => {});
+                  setInterestNotified(true);
+                  return;
+                }
+                setCategory('job');
+                setPreviewImages([]);
+              }}
+              className={`group relative bg-gradient-to-b from-blue-50/50 to-indigo-50/30 border-2 rounded-3xl p-6 flex flex-col justify-between transition-all duration-300 ${
+                !isPhysicalShippingSupported(userCountry)
+                  ? 'border-gray-200 opacity-60 cursor-not-allowed'
+                  : 'border-blue-200 hover:border-blue-500 hover:shadow-xl hover:shadow-blue-100 cursor-pointer'
+              }`}
             >
               <div>
                 <div className="flex items-center justify-between mb-4">
                   <div className="w-12 h-12 rounded-2xl bg-blue-600 text-white flex items-center justify-center shadow-lg shadow-blue-500/30 group-hover:scale-110 transition-transform">
                     <Printer size={24} />
                   </div>
-                  <span className="text-[9px] font-black uppercase tracking-wider text-blue-600 bg-blue-100 px-2.5 py-1 rounded-full">
-                    Popular
+                  <span className={`text-[9px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full ${
+                    !isPhysicalShippingSupported(userCountry)
+                      ? 'text-amber-700 bg-amber-100'
+                      : 'text-blue-600 bg-blue-100'
+                  }`}>
+                    {!isPhysicalShippingSupported(userCountry) ? `Coming Soon (${userCountry})` : 'Popular'}
                   </span>
                 </div>
                 <h3 className="text-lg font-black text-gray-900 uppercase tracking-wide mb-2 group-hover:text-blue-600 transition-colors">
                   Order 3D Print
                 </h3>
                 <p className="text-xs text-gray-600 font-medium leading-relaxed mb-4">
-                  Upload your 3D model (.STL, .3MF), get an instant price estimate, and receive offers from local 3D print makers.
+                  {!isPhysicalShippingSupported(userCountry)
+                    ? `On-demand 3D printing isn't available in ${getCountryInfo(userCountry).name} yet. Currently active in PL, DE, CZ & IT.`
+                    : 'Upload your 3D model (.STL, .3MF), get an instant price estimate, and receive offers from local 3D print makers.'}
                 </p>
                 <ul className="space-y-2 text-[11px] text-gray-500 font-semibold mb-6">
                   <li className="flex items-center gap-2">
@@ -976,30 +1050,53 @@ export default function AddOfferPage() {
                   </li>
                 </ul>
               </div>
-              <button type="button" className="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-black text-xs uppercase tracking-wider rounded-2xl shadow-md transition-all">
-                Request a Print →
+              <button type="button" disabled={!isPhysicalShippingSupported(userCountry)} className="w-full py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 disabled:text-gray-600 text-white font-black text-xs uppercase tracking-wider rounded-2xl shadow-md transition-all">
+                {!isPhysicalShippingSupported(userCountry) ? 'Not Available in Your Region Yet' : 'Request a Print →'}
               </button>
             </div>
 
             {/* Card 2: Physical Item */}
             <div 
-              onClick={() => { setCategory('physical'); setPreviewImages([]); }}
-              className="group relative bg-gradient-to-b from-emerald-50/50 to-teal-50/30 border-2 border-emerald-200 hover:border-emerald-500 rounded-3xl p-6 flex flex-col justify-between transition-all duration-300 hover:shadow-xl hover:shadow-emerald-100 cursor-pointer"
+              onClick={() => {
+                if (!isPhysicalShippingSupported(userCountry)) {
+                  notifyCountryInterest({
+                    countryCode: userCountry,
+                    userEmail: user?.email,
+                    userId: user?.id,
+                    context: 'upload_physical_click',
+                  }).catch(() => {});
+                  setInterestNotified(true);
+                  return;
+                }
+                setCategory('physical');
+                setPreviewImages([]);
+              }}
+              className={`group relative bg-gradient-to-b from-emerald-50/50 to-teal-50/30 border-2 rounded-3xl p-6 flex flex-col justify-between transition-all duration-300 ${
+                !isPhysicalShippingSupported(userCountry)
+                  ? 'border-gray-200 opacity-60 cursor-not-allowed'
+                  : 'border-emerald-200 hover:border-emerald-500 hover:shadow-xl hover:shadow-emerald-100 cursor-pointer'
+              }`}
             >
               <div>
                 <div className="flex items-center justify-between mb-4">
                   <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow-lg shadow-emerald-500/30 group-hover:scale-110 transition-transform">
                     <Box size={24} />
                   </div>
-                  <span className="text-[9px] font-black uppercase tracking-wider text-emerald-600 bg-emerald-100 px-2.5 py-1 rounded-full">
-                    Makers
+                  <span className={`text-[9px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full ${
+                    !isPhysicalShippingSupported(userCountry)
+                      ? 'text-amber-700 bg-amber-100'
+                      : 'text-emerald-600 bg-emerald-100'
+                  }`}>
+                    {!isPhysicalShippingSupported(userCountry) ? `Coming Soon (${userCountry})` : 'Makers'}
                   </span>
                 </div>
                 <h3 className="text-lg font-black text-gray-900 uppercase tracking-wide mb-2 group-hover:text-emerald-600 transition-colors">
                   Sell Physical 3D Item
                 </h3>
                 <p className="text-xs text-gray-600 font-medium leading-relaxed mb-4">
-                  List pre-printed physical items, replacement parts, or custom 3D products directly for buyers.
+                  {!isPhysicalShippingSupported(userCountry)
+                    ? `Physical item shipping isn't available in ${getCountryInfo(userCountry).name} yet. Currently active in PL, DE, CZ & IT.`
+                    : 'List pre-printed physical items, replacement parts, or custom 3D products directly for buyers.'}
                 </p>
                 <ul className="space-y-2 text-[11px] text-gray-500 font-semibold mb-6">
                   <li className="flex items-center gap-2">
@@ -1016,8 +1113,8 @@ export default function AddOfferPage() {
                   </li>
                 </ul>
               </div>
-              <button type="button" className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs uppercase tracking-wider rounded-2xl shadow-md transition-all">
-                List Physical Product →
+              <button type="button" disabled={!isPhysicalShippingSupported(userCountry)} className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 disabled:bg-gray-300 disabled:text-gray-600 text-white font-black text-xs uppercase tracking-wider rounded-2xl shadow-md transition-all">
+                {!isPhysicalShippingSupported(userCountry) ? 'Not Available in Your Region Yet' : 'List Physical Product →'}
               </button>
             </div>
 
